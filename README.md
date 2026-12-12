@@ -91,7 +91,7 @@ There is some support for using the mouse.
 
 The main thread owns the input hooks, bar windows, and menu orchestration.
 `swm-window-manager` owns the runtime, window-event hooks, window positioning,
-and the border and drop-preview windows. All menus use a SimpleWindowManager-owned egui tool window and OpenGL context on the dedicated `swm-egui-window-menu` thread. Its window/context persist while hidden. SWM no longer starts NFM's Skia picker runtime or its presentation thread.
+and the border and drop-preview windows. All menus use a SimpleWindowManager-owned egui tool window on the dedicated `swm-egui-window-menu` thread, drawn with Direct3D 11 into a DirectComposition swap chain. Its window and swap chain persist while hidden. SWM no longer starts NFM's Skia picker runtime or its presentation thread.
 
 Keyboard hooks recognize compiled bindings and make the swallow/pass-through
 decision immediately. Window-manager actions use a bounded, nonblocking queue;
@@ -127,8 +127,8 @@ distinguish queued work from time spent executing it.
 ## egui window switcher
 
 The `ShowPicker(&builtin_pickers::WINDOWS)` binding now opens `nfm-egui` (the default configuration
-uses Alt+Space). SimpleWindowManager creates and owns the Win32 popup, OpenGL
-context and Win32 message loop directly. Windows keyboard, text/IME, pointer and
+uses Alt+Space). SimpleWindowManager creates and owns the Win32 popup, Direct3D
+swap chain and Win32 message loop directly. Windows keyboard, text/IME, pointer and
 clipboard input is translated into egui events; neither eframe nor winit is used. NFM provides window
 enumeration, immutable HWND payloads, background fuzzy search and the picker UI.
 The popup is a tool window, so it is excluded from normal window management and
@@ -235,7 +235,7 @@ routing, and `nfm-file-system` owns filesystem options
 and scanning. SWM does not depend on `nfm-rust-win32host` or compile its legacy
 picker runtime, view model, DLL entry points, or Skia menu renderer.
 Neither `rust_nfm.dll` nor `LibNfm.dll` is required. The bar also uses egui and
-OpenGL; SWM has no Skia dependency. Each bar owns a persistent OpenGL 3.3 context
+Direct3D 11; SWM has no Skia or OpenGL dependency. Each bar owns a persistent swap chain
 and font atlas on its Win32 window thread. Its existing pixel layout, workspace
 click targets, 1500 ms status timer, and non-activating tool window remain intact.
 Configured Windows fonts are loaded through GDI, with installed JetBrains Nerd
@@ -652,7 +652,7 @@ display and unhides hidden taskbars.
 
 ## egui filesystem menu
 
-`ShowPicker(&builtin_pickers::FILE_SYSTEM)` uses the same persistent, undecorated OpenGL window as the window
+`ShowPicker(&builtin_pickers::FILE_SYSTEM)` uses the same persistent, undecorated egui window as the window
 switcher. NFM streams filesystem snapshots into the shared egui picker while
 scanning continues. The initial scan retains the existing five-level limit;
 entering a directory searches its subtree. Closing or navigating cancels the old
@@ -782,7 +782,7 @@ Command sources are built synchronously from the small in-memory command list on
 
 Filesystem directory transitions retain the same egui control and its presented rows/preview while the replacement scan begins. Old selections are disabled until replacement results arrive; incomplete empty snapshots do not clear the display. Completed empty directories clear the retained content.
 
-The native egui host disables OpenGL swap-interval waiting, matching Ghostty. Opening frames discard stale input but still render the picker, avoiding a deliberately blank frame. Repaint requests wake the Win32 message loop directly, including while hidden; there is no hidden-window sleep. A separate native popup still requires window visibility and focus transitions. The host never registers raw input, attaches input queues, or injects modifier events into Windows. SWM's global keyboard hook remains unchanged.
+The native egui host presents without waiting for vsync, matching Ghostty. Opening frames discard stale input but still render the picker, avoiding a deliberately blank frame. Repaint requests wake the Win32 message loop directly, including while hidden; there is no hidden-window sleep. A separate native popup still requires window visibility and focus transitions. The host never registers raw input, attaches input queues, or injects modifier events into Windows. SWM's global keyboard hook remains unchanged.
 
 The egui windows picker displays a live DWM thumbnail of the selected window. Ctrl+P or Ctrl+Space toggles preview. Thumbnails preserve aspect ratio, follow DPI and layout changes, and are released when hidden, help opens, the selected window disappears, or the menu closes. SWM owns DWM handles; the shared NFM control only supplies preview bounds.
 

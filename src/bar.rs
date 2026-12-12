@@ -1143,7 +1143,7 @@ pub fn create_bars(
     }
     let mut class: WNDCLASSEXW = unsafe { zeroed() };
     class.cbSize = size_of::<WNDCLASSEXW>() as u32;
-    class.style = CS_OWNDC;
+    class.style = 0;
     class.lpfnWndProc = Some(bar_message_loop);
     class.hInstance = instance;
     class.lpszClassName = class_name.as_ptr();
@@ -1174,7 +1174,8 @@ pub fn create_bars(
     {
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                // DirectComposition supplies every pixel of the bar.
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
                 class_name.as_ptr(),
                 title.as_ptr(),
                 WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
@@ -1645,7 +1646,6 @@ mod tests {
 
     #[test]
     fn a_bars_state_lives_from_attach_until_detach() {
-        use windows_sys::Win32::Graphics::OpenGL::wglGetCurrentContext;
         let window = crate::bar_renderer::tests::TestWindow::new();
         let count = || BARS.with(|bars| bars.borrow().len());
         let before = count();
@@ -1670,6 +1670,5 @@ mod tests {
         detach(window.0);
         assert_eq!(count(), before);
         assert!(with_bar(window.0, |_| ()).is_none());
-        assert!(unsafe { wglGetCurrentContext() }.is_null());
     }
 }

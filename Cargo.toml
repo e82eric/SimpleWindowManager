@@ -12,13 +12,14 @@ path = "src/swm_mailbox.rs"
 
 [dependencies]
 csv = "1"
+dhat = { version = "0.3", optional = true }
 crossbeam-channel = "0.5"
 nfm-picker-sources = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
 nfm-window-egui = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
 nfm-process-egui = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
 nfm-file-system-egui = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
 nfm_file_system = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
-nfm-egui = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba", features = ["opengl"] }
+nfm-egui = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
 nfm_search_core = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
 nfm-win32 = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
 nfm-preview-file = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
@@ -48,7 +49,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_Ime",
     "Win32_System_Memory",
     "Win32_System_DataExchange",
-    "Win32_Graphics_OpenGL",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
@@ -68,8 +68,20 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+# A diagnostic build that records the call stack of every allocation and, as SWM
+# quits, writes where its memory went to %TEMP%\swm-dhat-heap.json. Slow; build
+# it with `.\build.ps1 -Dev --profile profiling --features heap-profile` (-Dev
+# leaves out --release, which cargo will not take beside --profile).
+heap-profile = ["dep:dhat"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
 debug = "line-tables-only"
 strip = "symbols"
+
+# Release code with symbols kept, so a heap profile can name its call stacks.
+[profile.profiling]
+inherits = "release"
+strip = "none"

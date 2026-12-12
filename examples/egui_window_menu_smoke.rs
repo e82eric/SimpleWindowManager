@@ -1,4 +1,4 @@
-//! Exercises the actual OpenGL host without starting a second window manager.
+//! Exercises the actual Direct3D egui host without starting a second window manager.
 use simple_window_manager_rs::builtin_pickers::{
     CommandList, DataRow, DataTable, FileAction, Files, Processes, Windows,
 };
@@ -629,6 +629,6 @@ fn main() {
     drop(host);
     wait_until(|| unsafe { IsWindow(hwnd) == 0 });
     println!(
-        "OpenGL host smoke passed: all menu types, visible command handoffs without native hide events, stale Enter suppression, slash completion navigation, typing, cancellation, reopen and shutdown"
+        "egui host smoke passed: all menu types, visible command handoffs without native hide events, stale Enter suppression, slash completion navigation, typing, cancellation, reopen and shutdown"
     );
 }

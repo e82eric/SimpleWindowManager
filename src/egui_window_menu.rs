@@ -1,4 +1,4 @@
-//! SimpleWindowManager owns this native tool window, event loop and OpenGL renderer.
+//! SimpleWindowManager owns this native tool window, event loop and Direct3D renderer.
 //! NFM supplies only enumeration, search and the embedded picker control.
 use crate::picker::{Outcome, PickerHost, PickerRequest, PickerView};
 use nfm_egui::{Appearance, Placement, egui};

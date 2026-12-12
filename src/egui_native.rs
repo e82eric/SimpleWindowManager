@@ -1,19 +1,14 @@
 //! Win32-only egui host. No global hooks, raw-input registration, synthetic keys,
 //! or attachment to another thread's input queue.
+use crate::egui_d3d11::Renderer;
 use crate::egui_window_menu::WindowMenuApp;
-use glow::HasContext;
-use nfm_egui::{
-    egui,
-    renderer::{Renderer, glow},
-};
-use std::{
-    ffi::CString,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use crate::gpu::{GpuError, WindowTarget};
+use nfm_egui::egui;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::*, Gdi::*, OpenGL::*},
+    Graphics::Gdi::*,
     System::{DataExchange::*, LibraryLoader::*, Memory::*},
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
@@ -21,7 +16,6 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
-use windows_sys::Win32::{System::Threading::INFINITE, UI::Controls::MARGINS};
 
 const WAKE: u32 = WM_APP + 109;
 const CLASS: &str = "SWM.NativeEguiPicker";
@@ -403,9 +397,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: i
 
 struct NativeWindow {
     hwnd: HWND,
-    dc: HDC,
-    rc: HGLRC,
-    module: HMODULE,
     input: Box<Input>,
 }
 impl NativeWindow {
@@ -414,7 +405,6 @@ impl NativeWindow {
             let instance = GetModuleHandleW(std::ptr::null());
             let class = wide(CLASS);
             let wc = WNDCLASSW {
-                style: CS_OWNDC,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance,
                 hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
@@ -426,13 +416,12 @@ impl NativeWindow {
             }
             let mut window = Self {
                 hwnd: std::ptr::null_mut(),
-                dc: std::ptr::null_mut(),
-                rc: std::ptr::null_mut(),
-                module: std::ptr::null_mut(),
                 input: Box::default(),
             };
             window.hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                // DirectComposition supplies every pixel, with the alpha that
+                // lets what is behind the window show around its panels.
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 class.as_ptr(),
                 wide("SimpleWindowManager window switcher").as_ptr(),
                 WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
@@ -448,109 +437,68 @@ impl NativeWindow {
             if window.hwnd.is_null() {
                 return Err(win_error("CreateWindowExW"));
             }
-            window.dc = GetDC(window.hwnd);
-            if window.dc.is_null() {
-                return Err(win_error("GetDC"));
-            }
-            let pfd = PIXELFORMATDESCRIPTOR {
-                nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
-                nVersion: 1,
-                dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
-                iPixelType: PFD_TYPE_RGBA,
-                cColorBits: 32,
-                cAlphaBits: 8,
-                cDepthBits: 24,
-                cStencilBits: 8,
-                ..Default::default()
-            };
-            let format = ChoosePixelFormat(window.dc, &pfd);
-            if format == 0 || SetPixelFormat(window.dc, format, &pfd) == 0 {
-                return Err(win_error("SetPixelFormat"));
-            }
-            window.rc = wglCreateContext(window.dc);
-            if window.rc.is_null() || wglMakeCurrent(window.dc, window.rc) == 0 {
-                return Err(win_error("wglCreateContext"));
-            }
-            if let Some(proc) = wglGetProcAddress(c"wglCreateContextAttribsARB".as_ptr().cast()) {
-                let create: unsafe extern "system" fn(HDC, HGLRC, *const i32) -> HGLRC =
-                    std::mem::transmute(proc);
-                // OpenGL 3.3 core context, independent of any other application's context.
-                let modern = create(
-                    window.dc,
-                    std::ptr::null_mut(),
-                    [0x2091, 3, 0x2092, 3, 0x9126, 1, 0].as_ptr(),
-                );
-                if modern.is_null() {
-                    return Err(win_error("OpenGL 3.3 context"));
-                }
-                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-                wglDeleteContext(window.rc);
-                window.rc = modern;
-                if wglMakeCurrent(window.dc, window.rc) == 0 {
-                    return Err(win_error("wglMakeCurrent"));
-                }
-            } else {
-                return Err("OpenGL 3.3 context creation is unavailable".into());
-            }
-            if let Some(proc) = wglGetProcAddress(c"wglSwapIntervalEXT".as_ptr().cast()) {
-                let swap: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
-                swap(0);
-            }
-            // System32 only: SWM is elevated, so a copy beside the exe must not load.
-            window.module = LoadLibraryExW(
-                wide("opengl32.dll").as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            if window.module.is_null() {
-                return Err(win_error("LoadLibraryExW(opengl32)"));
-            }
-            let margins = MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            };
-            if DwmExtendFrameIntoClientArea(window.hwnd, &margins) < 0 {
-                return Err("DWM transparency unavailable".into());
-            }
             Ok(window)
         }
-    }
-    fn gl(&self) -> Arc<glow::Context> {
-        Arc::new(unsafe {
-            glow::Context::from_loader_function(|name| {
-                let name = CString::new(name).unwrap();
-                let pointer = wglGetProcAddress(name.as_ptr().cast())
-                    .map_or(std::ptr::null(), |p| p as *const std::ffi::c_void);
-                if pointer.is_null() || [1, 2, 3, usize::MAX].contains(&(pointer as usize)) {
-                    GetProcAddress(self.module, name.as_ptr().cast())
-                        .map_or(std::ptr::null(), |p| p as *const std::ffi::c_void)
-                } else {
-                    pointer
-                }
-            })
-        })
     }
 }
 impl Drop for NativeWindow {
     fn drop(&mut self) {
         unsafe {
-            wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-            if !self.rc.is_null() {
-                wglDeleteContext(self.rc);
-            }
-            if !self.dc.is_null() {
-                ReleaseDC(self.hwnd, self.dc);
-            }
             if !self.hwnd.is_null() {
                 DestroyWindow(self.hwnd);
             }
-            if !self.module.is_null() {
-                FreeLibrary(self.module);
-            }
         }
     }
+}
+
+/// The window's swap chain and the egui renderer drawing into it.
+struct Surface {
+    target: WindowTarget,
+    renderer: Renderer,
+}
+impl Surface {
+    fn new(hwnd: HWND) -> Result<Self, GpuError> {
+        let gpu = crate::gpu::shared()?;
+        Ok(Self {
+            target: WindowTarget::new(gpu.clone(), hwnd as isize, [1600, 312], true)?,
+            renderer: Renderer::new(gpu)?,
+        })
+    }
+
+    /// Draws `output` at `size` pixels, and shows it when `present`.
+    fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        size: [u32; 2],
+        output: &mut egui::FullOutput,
+        present: bool,
+    ) -> Result<(), GpuError> {
+        let view = self.target.view(size)?;
+        self.renderer
+            .render(ctx, &view, size, [0.0; 4], output)?;
+        drop(view);
+        if present {
+            self.target.present()?;
+        }
+        Ok(())
+    }
+}
+
+/// Makes egui send its font atlas again in full, for a renderer on a new device.
+/// Changing the font definitions rebuilds the fonts, so this adds or removes a
+/// family nothing uses.
+fn resend_fonts(ctx: &egui::Context) {
+    let mut definitions = ctx.fonts(|fonts| fonts.definitions().clone());
+    let marker = egui::FontFamily::Name("swm-new-device".into());
+    if definitions.families.remove(&marker).is_none() {
+        let fallback = definitions
+            .families
+            .get(&egui::FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        definitions.families.insert(marker, fallback);
+    }
+    ctx.set_fonts(definitions);
 }
 
 pub(crate) fn run(
@@ -562,8 +510,8 @@ pub(crate) fn run(
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let mut window = NativeWindow::new()?;
-    let gl = window.gl();
-    let mut renderer = Renderer::new(gl.clone())?;
+    // Made again, with the fonts sent again, after the device is lost.
+    let mut surface = Some(Surface::new(window.hwnd)?);
     let ctx = egui::Context::default();
     let hwnd_id = window.hwnd as usize;
     ctx.set_request_repaint_callback(move |info| unsafe {
@@ -586,7 +534,6 @@ pub(crate) fn run(
             while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if message.message == WM_QUIT {
                     app.logic(&ctx, true);
-                    renderer.destroy();
                     return Ok(());
                 }
                 TranslateMessage(&message);
@@ -626,21 +573,32 @@ pub(crate) fn run(
             let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
             viewport.native_pixels_per_point = Some(scale);
             viewport.focused = Some(focused);
-            let mut output = ctx.run_ui(input, |ui| app.ui(ui));
-            // Always consume texture deltas, including the hidden startup frame.
-            unsafe {
-                gl.disable(glow::SCISSOR_TEST);
-                gl.clear_color(0.0, 0.0, 0.0, 0.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-            }
-            renderer.render(&ctx, size, &mut output);
-            unsafe {
-                // Keep the last complete frame visible while the main thread
-                // resolves a menu command. The accepting frame has closed rows.
-                if !app.awaiting_handoff() {
-                    SwapBuffers(window.dc);
+            if surface.is_none() {
+                match Surface::new(window.hwnd) {
+                    Ok(made) => {
+                        // Before the frame, so this frame sends the atlas.
+                        resend_fonts(&ctx);
+                        surface = Some(made);
+                    }
+                    Err(error) => crate::error_log::report("egui window surface", error),
                 }
             }
+            let mut output = ctx.run_ui(input, |ui| app.ui(ui));
+            // Always consume texture deltas, including the hidden startup frame.
+            // Keep the last complete frame visible while the main thread
+            // resolves a menu command. The accepting frame has closed rows.
+            if let Some(current) = surface.as_mut()
+                && let Err(error) = current.draw(&ctx, size, &mut output, !app.awaiting_handoff())
+            {
+                if current.target.gpu().lost() {
+                    surface = None;
+                    window.input.wake(Duration::ZERO);
+                }
+                crate::error_log::report("egui window paint", error);
+            }
+            // Left there only when there is no surface or drawing failed first;
+            // a new surface has the fonts sent again.
+            output.textures_delta.clear();
             for command in &output.platform_output.commands {
                 if let egui::OutputCommand::CopyText(text) = command {
                     unsafe {
@@ -701,12 +659,10 @@ pub(crate) fn run(
                 MWMO_INPUTAVAILABLE,
             ) == WAIT_FAILED
             {
-                renderer.destroy();
                 return Err(win_error("MsgWaitForMultipleObjectsEx"));
             }
         }
     }
-    renderer.destroy();
     Ok(())
 }
 

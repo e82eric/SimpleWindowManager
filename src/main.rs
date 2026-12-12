@@ -2,7 +2,35 @@
 
 use simple_window_manager_rs::Configuration;
 
+#[cfg(feature = "heap-profile")]
+#[global_allocator]
+static ALLOCATOR: dhat::Alloc = dhat::Alloc;
+
+#[cfg(not(feature = "heap-profile"))]
 fn main() {
+    run();
+}
+
+#[cfg(feature = "heap-profile")]
+fn main() {
+    // Written when this drops: what was allocated where, at the peak and at the end.
+    let profiler = dhat::Profiler::builder()
+        .file_name(std::env::temp_dir().join("swm-dhat-heap.json"))
+        .trim_backtraces(Some(32))
+        .build();
+    run();
+    drop(profiler);
+    // Other threads are still running, and allocating behind dhat's spinning
+    // lock. A normal exit kills them where they stand, perhaps holding it, and
+    // then frees thread-local data through dhat, spinning forever. With the
+    // profile written, end here, before anything else can allocate.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
+fn run() {
     simple_window_manager_rs::error_log::initialize();
     let startup = tracing::info_span!("startup", stage = tracing::field::Empty);
     let _startup = startup.enter();

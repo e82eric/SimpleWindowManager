@@ -1,48 +1,19 @@
-//! The egui/OpenGL renderer each Win32 bar keeps in its `bar::BarState`. All access
-//! is on the window thread.
+//! The egui renderer each Win32 bar keeps in its `bar::BarState`. It draws with
+//! Direct3D 11 on the device the whole process shares. All access is on the
+//! window thread.
 use super::bar::{BarAction, BarSnapshot, paint_bar};
-use glow::HasContext;
-use nfm_egui::{
-    egui,
-    renderer::{Renderer, glow},
-};
-use std::{ffi::CString, sync::Arc};
+use crate::egui_d3d11::Renderer;
+use crate::gpu::WindowTarget;
+use nfm_egui::egui;
+use std::sync::Arc;
 use windows_sys::Win32::{
-    Foundation::{FreeLibrary, HMODULE, HWND},
-    Graphics::{Gdi::*, OpenGL::*},
-    System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+    Foundation::{HWND, RECT},
+    Graphics::Gdi::*,
+    UI::WindowsAndMessaging::GetClientRect,
 };
 
-fn win_error(operation: &str) -> String {
-    format!("{operation}: Win32 error {}", unsafe {
-        windows_sys::Win32::Foundation::GetLastError()
-    })
-}
-
-/// Restore any context belonging to other UI on this thread after rendering a bar.
-struct CurrentContext {
-    dc: HDC,
-    rc: HGLRC,
-}
-impl CurrentContext {
-    fn capture() -> Self {
-        unsafe {
-            Self {
-                dc: wglGetCurrentDC(),
-                rc: wglGetCurrentContext(),
-            }
-        }
-    }
-}
-impl Drop for CurrentContext {
-    fn drop(&mut self) {
-        unsafe {
-            if wglGetCurrentContext() != self.rc && wglMakeCurrent(self.dc, self.rc) == 0 {
-                crate::error_log::last_win32("wglMakeCurrent(bar restore) failed");
-            }
-        }
-    }
-}
+/// The bar's background, under everything it draws.
+const BACKGROUND: [f32; 4] = [0x3c as f32 / 255.0, 0x38 as f32 / 255.0, 0x36 as f32 / 255.0, 1.0];
 
 /// What a bar frame asks of its window.
 pub(crate) struct BarFrame {
@@ -83,103 +54,42 @@ pub(crate) fn bar_input(size: [u32; 2], time: f64, events: Vec<egui::Event>) -> 
     input
 }
 
-/// One bar's egui context and its OpenGL context on the bar's window.
+/// A bar window's swap chain and the egui renderer drawing into it.
+struct Surface {
+    target: WindowTarget,
+    renderer: Renderer,
+}
+impl Surface {
+    fn new(hwnd: HWND) -> Result<Self, String> {
+        let gpu = crate::gpu::shared()?;
+        let mut client = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut client) };
+        let size = [client.right.max(1) as u32, client.bottom.max(1) as u32];
+        Ok(Self {
+            target: WindowTarget::new(gpu.clone(), hwnd as isize, size, false)?,
+            renderer: Renderer::new(gpu)?,
+        })
+    }
+}
+
+/// One bar's egui context and the Direct3D surface on the bar's window.
 pub(crate) struct BarRenderer {
     hwnd: HWND,
-    dc: HDC,
-    rc: HGLRC,
-    module: HMODULE,
-    gl: Option<Arc<glow::Context>>,
-    renderer: Option<Renderer>,
+    /// Made again after the device is lost.
+    surface: Option<Surface>,
     ctx: egui::Context,
     font_name: Option<String>,
     start: std::time::Instant,
 }
 impl BarRenderer {
     pub(crate) fn new(hwnd: HWND) -> Result<Self, String> {
-        let _previous = CurrentContext::capture();
-        let mut this = Self {
+        Ok(Self {
             hwnd,
-            dc: std::ptr::null_mut(),
-            rc: std::ptr::null_mut(),
-            module: std::ptr::null_mut(),
-            gl: None,
-            renderer: None,
+            surface: Some(Surface::new(hwnd)?),
             ctx: bar_context(),
             font_name: None,
             start: std::time::Instant::now(),
-        };
-        unsafe {
-            this.dc = GetDC(hwnd);
-            if this.dc.is_null() {
-                return Err(win_error("GetDC(bar)"));
-            }
-            let pfd = PIXELFORMATDESCRIPTOR {
-                nSize: std::mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
-                nVersion: 1,
-                dwFlags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER,
-                iPixelType: PFD_TYPE_RGBA,
-                cColorBits: 32,
-                cAlphaBits: 8,
-                ..Default::default()
-            };
-            let format = ChoosePixelFormat(this.dc, &pfd);
-            if format == 0 || SetPixelFormat(this.dc, format, &pfd) == 0 {
-                return Err(win_error("SetPixelFormat(bar)"));
-            }
-            this.rc = wglCreateContext(this.dc);
-            if this.rc.is_null() || wglMakeCurrent(this.dc, this.rc) == 0 {
-                return Err(win_error("wglCreateContext(bar)"));
-            }
-            let Some(proc) = wglGetProcAddress(c"wglCreateContextAttribsARB".as_ptr().cast())
-            else {
-                return Err("OpenGL 3.3 context creation is unavailable for the bar".into());
-            };
-            let create: unsafe extern "system" fn(HDC, HGLRC, *const i32) -> HGLRC =
-                std::mem::transmute(proc);
-            let modern = create(
-                this.dc,
-                std::ptr::null_mut(),
-                [0x2091, 3, 0x2092, 3, 0x9126, 1, 0].as_ptr(),
-            );
-            if modern.is_null() {
-                return Err(win_error("OpenGL 3.3 bar context"));
-            }
-            wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-            wglDeleteContext(this.rc);
-            this.rc = modern;
-            if wglMakeCurrent(this.dc, this.rc) == 0 {
-                return Err(win_error("wglMakeCurrent(bar)"));
-            }
-            if let Some(proc) = wglGetProcAddress(c"wglSwapIntervalEXT".as_ptr().cast()) {
-                let swap: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc);
-                swap(0);
-            }
-            let module_name: Vec<u16> = "opengl32.dll\0".encode_utf16().collect();
-            // System32 only: SWM is elevated, so a copy beside the exe must not load.
-            this.module = LoadLibraryExW(
-                module_name.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            if this.module.is_null() {
-                return Err(win_error("LoadLibraryExW(bar opengl32)"));
-            }
-            let gl = Arc::new(glow::Context::from_loader_function(|name| {
-                let name = CString::new(name).unwrap();
-                let pointer = wglGetProcAddress(name.as_ptr().cast())
-                    .map_or(std::ptr::null(), |p| p as *const std::ffi::c_void);
-                if pointer.is_null() || [1, 2, 3, usize::MAX].contains(&(pointer as usize)) {
-                    GetProcAddress(this.module, name.as_ptr().cast())
-                        .map_or(std::ptr::null(), |p| p as *const std::ffi::c_void)
-                } else {
-                    pointer
-                }
-            }));
-            this.renderer = Some(Renderer::new(gl.clone())?);
-            this.gl = Some(gl);
-        }
-        Ok(this)
+        })
     }
 
     /// Runs a frame of `snapshot` with the mouse `events` since the last one;
@@ -215,9 +125,8 @@ impl BarRenderer {
         if size.contains(&0) {
             return Ok(None);
         }
-        let _previous = CurrentContext::capture();
-        if unsafe { wglMakeCurrent(self.dc, self.rc) } == 0 {
-            return Err(win_error("wglMakeCurrent(bar paint)"));
+        if self.surface.is_none() {
+            self.surface = Some(Surface::new(self.hwnd)?);
         }
         if self.font_name.as_deref() != Some(font_name) {
             self.ctx.set_fonts(bar_fonts(font_name));
@@ -230,58 +139,62 @@ impl BarRenderer {
             .get(&egui::ViewportId::ROOT)
             .is_some_and(|viewport| viewport.repaint_delay.is_zero());
         let cursor = output.platform_output.cursor_icon;
-        let gl = self.gl.as_ref().unwrap();
-        unsafe {
-            gl.disable(glow::SCISSOR_TEST);
-            gl.clear_color(
-                0x3c as f32 / 255.0,
-                0x38 as f32 / 255.0,
-                0x36 as f32 / 255.0,
-                1.0,
-            );
-            gl.clear(glow::COLOR_BUFFER_BIT);
-        }
-        self.renderer
-            .as_mut()
-            .unwrap()
-            .render(&self.ctx, size, &mut output);
-        if present && unsafe { SwapBuffers(self.dc) } == 0 {
-            return Err(win_error("SwapBuffers(bar)"));
+        let surface = self.surface.as_mut().unwrap();
+        let drawn = (|| {
+            let view = surface.target.view(size)?;
+            surface
+                .renderer
+                .render(&self.ctx, &view, size, BACKGROUND, &mut output)?;
+            drop(view);
+            if present {
+                surface.target.present()?;
+            }
+            Ok::<_, crate::gpu::GpuError>(())
+        })();
+        // Left there only when drawing failed first; the context is made again.
+        output.textures_delta.clear();
+        if let Err(error) = drawn {
+            if surface.target.gpu().lost() {
+                // A new device starts without the font atlas, which a new
+                // context sends again in full.
+                self.surface = None;
+                self.ctx = bar_context();
+                self.font_name = None;
+            }
+            return Err(error.into());
         }
         Ok(Some((again, cursor)))
     }
-}
-impl Drop for BarRenderer {
-    fn drop(&mut self) {
-        let mut previous = CurrentContext::capture();
-        // Never restore a context which we are about to delete.
-        if previous.rc == self.rc {
-            previous.dc = std::ptr::null_mut();
-            previous.rc = std::ptr::null_mut();
-        }
-        unsafe {
-            if !self.rc.is_null() {
-                if wglMakeCurrent(self.dc, self.rc) != 0 {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.destroy();
-                    }
-                }
-                wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
-                wglDeleteContext(self.rc);
-            }
-            if !self.dc.is_null() {
-                ReleaseDC(self.hwnd, self.dc);
-            }
-            if !self.module.is_null() {
-                FreeLibrary(self.module);
-            }
-        }
+
+    #[cfg(test)]
+    fn gpu(&self) -> &Arc<crate::gpu::Gpu> {
+        self.surface.as_ref().unwrap().target.gpu()
     }
+}
+
+/// The font file `key` names, loaded by `load` the first time it is asked for and
+/// kept for the life of the process. Every bar's egui context, and the pickers',
+/// share these bytes, and egui takes static font data without copying it, so each
+/// font is in memory once. A font whose bytes match one already kept is that one.
+fn shared_font(key: String, load: impl FnOnce() -> Option<Vec<u8>>) -> Option<&'static [u8]> {
+    static FONTS: std::sync::Mutex<Vec<(String, &'static [u8])>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut fonts = FONTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, bytes)) = fonts.iter().find(|(known, _)| *known == key) {
+        return Some(bytes);
+    }
+    let loaded = load()?;
+    let bytes = match fonts.iter().find(|(_, bytes)| **bytes == loaded[..]) {
+        Some((_, bytes)) => *bytes,
+        None => Box::leak(loaded.into_boxed_slice()),
+    };
+    fonts.push((key, bytes));
+    Some(bytes)
 }
 
 pub(crate) fn bar_fonts(family: &str) -> egui::FontDefinitions {
     let mut definitions = egui::FontDefinitions::default();
-    let mut faces = Vec::new();
+    let mut faces: Vec<(String, &'static [u8])> = Vec::new();
     if let Some(bytes) = windows_font(family) {
         faces.push(("configured".to_owned(), bytes));
     }
@@ -298,8 +211,13 @@ pub(crate) fn bar_fonts(family: &str) -> egui::FontDefinitions {
             "JetBrainsMonoNerdFontPropo-Regular.ttf",
             "JetBrainsMonoNLNerdFontMono-Regular.ttf",
         ] {
-            if let Ok(bytes) = std::fs::read(folder.join(name)) {
-                faces.push((name.to_owned(), bytes));
+            let path = folder.join(name);
+            let read = || std::fs::read(&path).ok();
+            if let Some(bytes) = shared_font(path.display().to_string(), read) {
+                // The configured family is often this same file, installed.
+                if !faces.iter().any(|(_, known)| std::ptr::eq(*known, bytes)) {
+                    faces.push((name.to_owned(), bytes));
+                }
                 break;
             }
         }
@@ -308,7 +226,7 @@ pub(crate) fn bar_fonts(family: &str) -> egui::FontDefinitions {
     for (name, bytes) in faces {
         definitions
             .font_data
-            .insert(name, Arc::new(egui::FontData::from_owned(bytes)));
+            .insert(name, Arc::new(egui::FontData::from_static(bytes)));
     }
     let fallback = definitions
         .families
@@ -322,8 +240,13 @@ pub(crate) fn bar_fonts(family: &str) -> egui::FontDefinitions {
     definitions
 }
 
-/// Ask GDI for the configured installed face, without adding another font library.
-fn windows_font(family: &str) -> Option<Vec<u8>> {
+/// Ask GDI for the configured installed face, without adding another font
+/// library. It is read once for the process.
+fn windows_font(family: &str) -> Option<&'static [u8]> {
+    shared_font(format!("gdi:{family}"), || read_windows_font(family))
+}
+
+fn read_windows_font(family: &str) -> Option<Vec<u8>> {
     if family.is_empty() {
         return None;
     }
@@ -382,7 +305,7 @@ pub(crate) mod tests {
                 let class: Vec<u16> = "SWM.EguiBarTest\0".encode_utf16().collect();
                 let instance = GetModuleHandleW(std::ptr::null());
                 let wc = WNDCLASSW {
-                    style: CS_OWNDC,
+                    style: 0,
                     lpfnWndProc: Some(DefWindowProcW),
                     hInstance: instance,
                     lpszClassName: class.as_ptr(),
@@ -479,25 +402,11 @@ pub(crate) mod tests {
             .expect("the bar painted")
     }
 
+    /// The last frame drawn, `size` pixels, as RGBA rows from the top.
     fn pixels(renderer: &BarRenderer, size: [u32; 2]) -> Vec<u8> {
-        let _previous = CurrentContext::capture();
-        unsafe {
-            assert_ne!(wglMakeCurrent(renderer.dc, renderer.rc), 0);
-            let gl = renderer.gl.as_ref().unwrap();
-            let mut pixels = vec![0; (size[0] * size[1] * 4) as usize];
-            gl.read_buffer(glow::BACK);
-            gl.read_pixels(
-                0,
-                0,
-                size[0] as i32,
-                size[1] as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut pixels)),
-            );
-            assert_eq!(gl.get_error(), glow::NO_ERROR);
-            pixels
-        }
+        let pixels = renderer.surface.as_ref().unwrap().target.pixels();
+        assert_eq!(pixels.len(), (size[0] * size[1] * 4) as usize);
+        pixels
     }
 
     #[test]
@@ -621,23 +530,48 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn native_bar_rendering_preserves_contexts_and_releases_resources() {
+    fn bars_share_one_copy_of_each_font() {
+        let bytes = |definitions: &egui::FontDefinitions| {
+            let mut found: Vec<(String, *const u8)> = definitions
+                .font_data
+                .iter()
+                .map(|(name, data)| {
+                    assert!(
+                        matches!(data.font, std::borrow::Cow::Borrowed(_)),
+                        "{name} is a copy egui would copy again"
+                    );
+                    (name.clone(), data.font.as_ptr())
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let first = bar_fonts("Consolas");
+        assert!(first.font_data.contains_key("configured"));
+        assert_eq!(bytes(&first), bytes(&bar_fonts("Consolas")));
+        let configured = first.font_data["configured"].font.as_ptr();
+        assert!(
+            windows_font("Consolas").is_some_and(|face| std::ptr::eq(face.as_ptr(), configured)),
+            "GDI was asked for the face again"
+        );
+    }
+
+    #[test]
+    fn native_bars_share_one_device_and_release_their_resources() {
         let first_window = TestWindow::new();
         let second_window = TestWindow::new();
         let mut first = BarRenderer::new(first_window.0).unwrap();
-        assert!(unsafe { wglGetCurrentContext() }.is_null());
-        unsafe {
-            assert_ne!(wglMakeCurrent(first.dc, first.rc), 0);
-        }
         let mut second = BarRenderer::new(second_window.0).unwrap();
-        assert_eq!(unsafe { wglGetCurrentContext() }, first.rc);
+        assert!(
+            Arc::ptr_eq(first.gpu(), second.gpu()),
+            "each bar made its own device"
+        );
         let foreground = unsafe { GetForegroundWindow() };
         let mut snapshot = snapshot();
         let size = [1600, 29];
         second
             .paint(size, &snapshot, Vec::new(), false)
             .unwrap();
-        assert_eq!(unsafe { wglGetCurrentContext() }, first.rc);
         let rendered = pixels(&second, size);
         assert!(
             rendered
@@ -669,7 +603,7 @@ pub(crate) mod tests {
         );
         if let Some(path) = std::env::var_os("SWM_BAR_PREVIEW_BMP") {
             let write = |path: &std::path::Path, rendered: &[u8]| {
-                // Positive BMP height uses the same bottom-up row order as OpenGL.
+                // A negative BMP height takes rows from the top, as read back.
                 let mut bmp = Vec::new();
                 bmp.extend_from_slice(b"BM");
                 bmp.extend_from_slice(&(54u32 + rendered.len() as u32).to_le_bytes());
@@ -677,7 +611,7 @@ pub(crate) mod tests {
                 bmp.extend_from_slice(&54u32.to_le_bytes());
                 bmp.extend_from_slice(&40u32.to_le_bytes());
                 bmp.extend_from_slice(&(size[0] as i32).to_le_bytes());
-                bmp.extend_from_slice(&(size[1] as i32).to_le_bytes());
+                bmp.extend_from_slice(&(-(size[1] as i32)).to_le_bytes());
                 bmp.extend_from_slice(&1u16.to_le_bytes());
                 bmp.extend_from_slice(&32u16.to_le_bytes());
                 bmp.extend_from_slice(&[0; 24]);
@@ -706,16 +640,19 @@ pub(crate) mod tests {
             .paint([800, 29], &snapshot, Vec::new(), true)
             .unwrap();
         assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        // A bar that resizes draws at its new size.
+        assert_eq!(pixels(&second, [800, 29]).len(), 800 * 29 * 4);
         drop(second);
-        assert_eq!(unsafe { wglGetCurrentContext() }, first.rc);
+        // Dropping one bar leaves the other drawing on the device they shared.
         first
             .paint([1600, 40], &snapshot, Vec::new(), false)
             .unwrap();
+        let gpu = first.gpu().clone();
         drop(first);
-        assert!(unsafe { wglGetCurrentContext() }.is_null());
-        // A fresh window/context exercises shutdown followed by recreation.
+        // A fresh window exercises shutdown followed by recreation.
         let third_window = TestWindow::new();
         let mut third = BarRenderer::new(third_window.0).unwrap();
+        assert!(Arc::ptr_eq(&gpu, third.gpu()));
         third
             .paint([1600, 40], &snapshot, Vec::new(), true)
             .unwrap();

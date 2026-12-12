@@ -15,15 +15,11 @@ pub fn border_rect(target: crate::Rect) -> crate::Rect {
 mod dcomp {
     use std::cell::RefCell;
     use std::time::Instant;
-    use windows::Win32::Foundation::{HMODULE, HWND, POINT};
+    use windows::Win32::Foundation::{HWND, POINT};
     use windows::Win32::Graphics::Direct2D::Common::*;
     use windows::Win32::Graphics::Direct2D::*;
-    use windows::Win32::Graphics::Direct3D::*;
-    use windows::Win32::Graphics::Direct3D11::*;
     use windows::Win32::Graphics::DirectComposition::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
-    use windows::Win32::Graphics::Dxgi::*;
-    use windows::core::Interface;
 
     thread_local! {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -78,7 +74,7 @@ mod dcomp {
     }
 
     struct State {
-        _d3d: ID3D11Device,
+        _gpu: std::sync::Arc<crate::gpu::Gpu>,
         _d2_device: ID2D1Device,
         device: IDCompositionDesktopDevice,
         _target: IDCompositionTarget,
@@ -160,27 +156,17 @@ mod dcomp {
             normal: u32,
             lost: u32,
         ) -> crate::platform_error::PlatformResult<Self> {
-            let mut d3d = None;
-            logged("D3D11CreateDevice(border)", unsafe {
-                D3D11CreateDevice(
-                    None::<&IDXGIAdapter>,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut d3d),
-                    None,
-                    None,
-                )
+            let gpu = crate::gpu::shared().map_err(|error| {
+                crate::platform_error::PlatformError::hresult(error.operation, error.hresult)
             })?;
-            let d3d = d3d.unwrap();
-            let dxgi: IDXGIDevice = logged("QueryInterface(border DXGI device)", d3d.cast())?;
+            // Direct2D draws the pieces below on the shared immediate context.
+            let _lock = gpu.lock();
+            let dxgi = &gpu.dxgi;
             let factory: ID2D1Factory1 = logged("D2D1CreateFactory(border)", unsafe {
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
             })?;
             let d2_device = logged("CreateDevice(border D2D)", unsafe {
-                factory.CreateDevice(&dxgi)
+                factory.CreateDevice(dxgi)
             })?;
             let device: IDCompositionDesktopDevice =
                 logged("DCompositionCreateDevice2(border)", unsafe {
@@ -223,7 +209,7 @@ mod dcomp {
             logged("SetRoot(border)", unsafe { target.SetRoot(&root) })?;
             // The first draw positions all pieces and commits their initial content.
             Ok(Self {
-                _d3d: d3d,
+                _gpu: gpu.clone(),
                 _d2_device: d2_device,
                 device,
                 _target: target,
