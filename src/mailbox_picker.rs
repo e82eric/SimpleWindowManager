@@ -285,12 +285,7 @@ impl PickerView for View {
                 None
             }
             Some(PickerEvent::Cancelled) => Some(Outcome::Cancelled),
-            Some(PickerEvent::CopyRequested(selection)) => {
-                ctx.copy_text(selection.text);
-                self.picker.notify_copied(ctx);
-                None
-            }
-            None => None,
+            Some(PickerEvent::Answered { .. }) | None => None,
         }
     }
 }

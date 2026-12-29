@@ -244,7 +244,7 @@ impl PickerView for CommandsView {
                 }
                 Target::Command(command) => Some(crate::prompt_page::start(command)),
             },
-            event => crate::egui_data_menu::copy_or_close(ctx, &mut self.picker, event),
+            event => crate::egui_data_menu::close(event),
         }
     }
 }

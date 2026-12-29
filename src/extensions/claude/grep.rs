@@ -136,7 +136,7 @@ impl PickerRequest for Grep {
         picker.set_preview_provider(
             host.ctx,
             Arc::new(DocumentPreviewProvider::new(
-                move |selection: &nfm_egui::Selection<SharedItem>| {
+                move |selection: &nfm_egui::Selection<SharedItem>, _: &nfm_egui::Cancellation| {
                     let hit = preview_hits
                         .lock()
                         .unwrap()
@@ -497,7 +497,7 @@ impl PickerView for GrepView {
                 self.picker.notify_copied_value(ctx, &resume);
                 None
             }
-            event => crate::egui_data_menu::copy_or_close(ctx, &mut self.picker, event),
+            event => crate::egui_data_menu::close(event),
         }
     }
 }

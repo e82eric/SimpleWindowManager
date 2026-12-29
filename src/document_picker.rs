@@ -73,7 +73,7 @@ impl DocumentPicker {
         picker.set_preview_provider(
             ctx,
             Arc::new(DocumentPreviewProvider::new(
-                move |selection: &nfm_egui::Selection<SharedItem>| {
+                move |selection: &nfm_egui::Selection<SharedItem>, _: &nfm_egui::Cancellation| {
                     Ok((document.clone(), ranges.get(selection.index).copied()))
                 },
                 highlight,
@@ -114,8 +114,7 @@ impl PickerView for DocumentView {
         {
             self.0.focus_preview(ctx);
         }
-        let event = self.0.show(ctx, placement, appearance, false).event;
-        crate::egui_data_menu::copy_or_close(ctx, &mut self.0, event)
+        crate::egui_data_menu::close(self.0.show(ctx, placement, appearance, false).event)
     }
 }
 

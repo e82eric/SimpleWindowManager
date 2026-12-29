@@ -93,27 +93,17 @@ impl PickerView for DataView {
         appearance: &Appearance,
         _: bool,
     ) -> Option<Outcome> {
-        let event = self.0.show(ctx, placement, appearance, false).event;
-        copy_or_close(ctx, &mut self.0, event)
+        close(self.0.show(ctx, placement, appearance, false).event)
     }
 }
 
-/// Read-only handling: accepting closes, Esc goes back a page (closing from
-/// the first one), and copy requests copy the row.
-pub(crate) fn copy_or_close(
-    ctx: &egui::Context,
-    picker: &mut SharedPicker,
-    event: Option<PickerEvent<SharedItem>>,
-) -> Option<Outcome> {
+/// Read-only handling: accepting closes, and Esc goes back a page (closing from
+/// the first one). The picker copies rows itself.
+pub(crate) fn close(event: Option<PickerEvent<SharedItem>>) -> Option<Outcome> {
     match event {
         Some(PickerEvent::Accepted(_)) => Some(Outcome::Cancelled),
         Some(PickerEvent::Cancelled) => Some(Outcome::Back),
-        Some(PickerEvent::CopyRequested(selection)) => {
-            ctx.copy_text(selection.text);
-            picker.notify_copied(ctx);
-            None
-        }
-        Some(PickerEvent::CustomAction { .. }) | None => None,
+        Some(PickerEvent::CustomAction { .. } | PickerEvent::Answered { .. }) | None => None,
     }
 }
 
