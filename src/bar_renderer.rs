@@ -621,22 +621,42 @@ pub(crate) mod tests {
             .paint([1600, 40], &snapshot, Vec::new(), true)
             .unwrap();
         assert_eq!(third.canvas.device(), Some(device));
-        let picture = crate::drawing::tests::picture(third_window.0);
-        third.canvas.device();
-        assert_eq!(picture.take().unwrap().len(), 1);
-        assert!(picture.take().is_none());
+        // The border's pictures are on that device too.
+        let border = crate::border::create_border_window(0x2fbdfa, 0x7cc08e).unwrap();
+        pump_until(crate::border::has_pictures);
+        assert_eq!(third.canvas.device(), Some(device));
         // The device goes, as in a driver update: the frame that finds out is not drawn,
-        // and the bar is whole again with the one after it. So are the border's pictures.
+        // and the bar is whole again with the one after it. The border lets go of its
+        // pictures first, and then gets them anew.
         let before = pixels(&third, [1600, 40]);
         crate::drawing::tests::lose_device();
-        for _ in 0..2 {
-            third
-                .paint([1600, 40], &snapshot, Vec::new(), true)
-                .unwrap();
-            third.canvas.device();
-        }
+        third
+            .paint([1600, 40], &snapshot, Vec::new(), true)
+            .unwrap();
+        pump_until(|| !crate::border::has_pictures());
+        third.canvas.device();
+        third
+            .paint([1600, 40], &snapshot, Vec::new(), true)
+            .unwrap();
         assert_ne!(third.canvas.device(), Some(device));
         assert_eq!(pixels(&third, [1600, 40]), before);
-        assert_eq!(picture.take().unwrap().len(), 1);
+        pump_until(crate::border::has_pictures);
+        crate::border::clean();
+        unsafe { DestroyWindow(border.hwnd as _) };
+    }
+
+    /// Handles this thread's messages until `done`.
+    fn pump_until(done: impl Fn() -> bool) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < limit);
+            unsafe {
+                let mut message = MSG::default();
+                while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

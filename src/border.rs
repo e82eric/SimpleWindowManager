@@ -79,6 +79,8 @@ mod dcomp {
         _target: IDCompositionTarget,
         _root: IDCompositionVisual,
         pieces: Vec<Piece>,
+        /// The visuals that the pictures were made on, which hold them too.
+        spares: Vec<IDCompositionVisual>,
         previous: Option<(u32, u32, bool)>,
     }
 
@@ -130,16 +132,20 @@ mod dcomp {
             })?;
             let mut pieces = Vec::with_capacity(8);
             let mut pictures = Vec::with_capacity(16);
+            let mut spares = Vec::with_capacity(16);
             for slice in SLICES {
                 for color in [normal, lost] {
+                    let spare: IDCompositionVisual =
+                        logged("CreateVisual(border picture)", unsafe {
+                            device.CreateVisual()
+                        })?
+                        .into();
                     pictures.push(crate::drawing::Picture {
                         size: [slice.2, slice.3],
                         pixels: picture(slice, color),
-                        visual: logged("CreateVisual(border picture)", unsafe {
-                            device.CreateVisual()
-                        })?
-                        .into(),
+                        visual: spare.clone(),
                     });
+                    spares.push(spare);
                 }
                 let visual = logged("CreateVisual(border piece)", unsafe {
                     device.CreateVisual()
@@ -168,7 +174,27 @@ mod dcomp {
                 _target: target,
                 _root: root.into(),
                 pieces,
+                spares,
                 previous: None,
+            })
+        }
+
+        /// Drops the pictures and takes them off every visual.
+        fn let_go(&mut self) -> crate::platform_error::PlatformResult<()> {
+            let nothing = None::<&windows::core::IUnknown>;
+            for piece in &mut self.pieces {
+                piece.pictures = None;
+                logged("SetContent(border piece, none)", unsafe {
+                    piece.visual.SetContent(nothing)
+                })?;
+            }
+            for spare in &self.spares {
+                logged("SetContent(border picture, none)", unsafe {
+                    spare.SetContent(nothing)
+                })?;
+            }
+            logged("Commit(border without pictures)", unsafe {
+                self.device.Commit()
             })
         }
 
@@ -245,18 +271,40 @@ mod dcomp {
         });
     }
 
-    /// Takes the pictures that `drawing` has drawn, for the next `draw` to show.
+    /// Takes the pictures that `drawing` has drawn, for the next `draw` to show, or lets go
+    /// of those it has.
     pub fn take_pictures() {
+        use crate::drawing::Change;
         STATE.with(|slot| {
-            if let Some(state) = slot.borrow_mut().as_mut()
-                && let Some(drawn) = state.drawn.take()
-            {
-                for (piece, pictures) in state.pieces.iter_mut().zip(drawn.chunks_exact(2)) {
-                    piece.pictures = Some([pictures[0].clone(), pictures[1].clone()]);
+            let mut slot = slot.borrow_mut();
+            let Some(state) = slot.as_mut() else {
+                return;
+            };
+            match state.drawn.take() {
+                Some(Change::Show(drawn)) => {
+                    for (piece, pictures) in state.pieces.iter_mut().zip(drawn.chunks_exact(2)) {
+                        piece.pictures = Some([pictures[0].clone(), pictures[1].clone()]);
+                    }
+                    state.previous = None;
                 }
-                state.previous = None;
+                Some(Change::LetGo) => {
+                    if let Err(error) = state.let_go() {
+                        error.report();
+                    }
+                    crate::drawing::let_go();
+                }
+                None => {}
             }
         });
+    }
+
+    #[cfg(test)]
+    pub fn has_pictures() -> bool {
+        STATE.with(|slot| {
+            let slot = slot.borrow();
+            slot.as_ref()
+                .is_some_and(|state| state.pieces.iter().all(|piece| piece.pictures.is_some()))
+        })
     }
 
     /// Block until the composition engine has taken the last committed layout.
@@ -655,6 +703,12 @@ pub fn update_border(window: &BorderWindow, target: Option<(isize, crate::Rect)>
 
 pub fn clean() {
     dcomp::clean();
+}
+
+/// Whether the border of this thread has its pictures.
+#[cfg(test)]
+pub(crate) fn has_pictures() -> bool {
+    dcomp::has_pictures()
 }
 
 #[cfg(test)]

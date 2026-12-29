@@ -70,23 +70,32 @@ struct Pictures {
 // DirectComposition's and DXGI's objects can be used from any thread.
 unsafe impl Send for Pictures {}
 
-/// Where the thread leaves the swap chains that show the pictures, in their order.
+/// What the window of the pictures has to do.
+pub(crate) enum Change {
+    /// Show these: the swap chains of the pictures, in their order.
+    Show(Vec<IDXGISwapChain3>),
+    /// Their device was lost. Drop them, take them off every visual, and call `let_go`:
+    /// no new device can be made on the graphics card while something holds the old one.
+    LetGo,
+}
+
+/// Where the thread leaves the last change.
 #[derive(Clone, Default)]
-pub(crate) struct Drawn(Arc<Mutex<Option<Vec<IDXGISwapChain3>>>>);
+pub(crate) struct Drawn(Arc<Mutex<Option<Change>>>);
 impl Drawn {
-    fn slot(&self) -> MutexGuard<'_, Option<Vec<IDXGISwapChain3>>> {
+    fn slot(&self) -> MutexGuard<'_, Option<Change>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub(crate) fn take(&self) -> Option<Vec<IDXGISwapChain3>> {
+    pub(crate) fn take(&self) -> Option<Change> {
         self.slot().take()
     }
 }
 
-/// Has `pictures` drawn. Each time they are, they are in what this returns and `message`
-/// is posted to `hwnd`.
+/// Has `pictures` drawn. `message` is posted to `hwnd` for each change that is left in
+/// what this returns.
 pub(crate) fn draw_pictures(hwnd: isize, message: u32, pictures: Vec<Picture>) -> Drawn {
     let drawn = Drawn::default();
     let shared = &thread().shared;
@@ -100,12 +109,20 @@ pub(crate) fn draw_pictures(hwnd: isize, message: u32, pictures: Vec<Picture>) -
     drawn
 }
 
+/// Says that nothing holds the swap chains of the lost device any more.
+pub(crate) fn let_go() {
+    let shared = &thread().shared;
+    shared.waiting().let_go = true;
+    shared.wake.notify_one();
+}
+
 /// What waits for the thread.
 #[derive(Default)]
 struct Waiting {
     frames: HashMap<u64, (Arc<Window>, Frame)>,
     gone: Vec<u64>,
     pictures: Option<Pictures>,
+    let_go: bool,
     stop: bool,
     #[cfg(test)]
     asked: Vec<tests::Question>,
@@ -230,10 +247,24 @@ impl Drop for Canvas {
 }
 
 fn run(shared: &Shared) {
+    // Loaded for good: wgpu frees it with its device, and the border can still hold swap
+    // chains then, whose code is in it.
+    unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        LoadLibraryExW(
+            windows_sys::w!("d3d12.dll"),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+    }
     let mut device = Device::default();
     let mut surfaces: HashMap<u64, Surface> = HashMap::new();
     let mut pictures: Option<Pictures> = None;
     let mut pictures_drawn = false;
+    // Whether swap chains of the device may be on the pictures' visuals.
+    let mut pictures_held = false;
     // What drawing a window, or the pictures, failed with last.
     let mut failed: HashMap<u64, String> = HashMap::new();
     let mut pictures_failed = None;
@@ -256,17 +287,26 @@ fn run(shared: &Shared) {
         if waiting.stop {
             return;
         }
+        if waiting.pictures.is_some() {
+            pictures = waiting.pictures;
+            pictures_drawn = false;
+        }
         for (id, (window, frame)) in waiting.frames {
             if device.gpu.as_ref().is_some_and(Gpu::lost) {
                 crate::error_log::report("draw a bar", "the graphics device was lost");
                 surfaces.clear();
                 device.gpu = None;
-                pictures_drawn = false;
             }
             if !frame.first && !surfaces.contains_key(&id) {
                 // It relies on textures that went with the surface.
                 window.stale.store(true, Ordering::Release);
                 continue;
+            }
+            if device.gpu.is_none() {
+                pictures_drawn = false;
+                if !let_go_of(pictures.as_ref(), &mut pictures_held, shared) {
+                    return;
+                }
             }
             // wgpu and egui_wgpu panic where a device goes in the middle of a frame.
             let drawn = catch_unwind(AssertUnwindSafe(|| {
@@ -274,7 +314,6 @@ fn run(shared: &Shared) {
             }))
             .unwrap_or_else(|_| {
                 surfaces.clear();
-                pictures_drawn = false;
                 Err(device.give_up("drawing panicked".into()))
             });
             match drawn {
@@ -289,18 +328,21 @@ fn run(shared: &Shared) {
                 }
             }
         }
-        if waiting.pictures.is_some() {
-            pictures = waiting.pictures;
-            pictures_drawn = false;
-        }
         if let Some(pictures) = &pictures
-            && !pictures_drawn
+            && !(pictures_drawn && device.gpu.is_some())
         {
-            let drawn = catch_unwind(AssertUnwindSafe(|| pictures.draw(device.get()?)))
-                .unwrap_or_else(|_| {
-                    surfaces.clear();
-                    Err(device.give_up("drawing panicked".into()))
-                });
+            if device.gpu.is_none() && !let_go_of(Some(pictures), &mut pictures_held, shared) {
+                return;
+            }
+            let drawn = catch_unwind(AssertUnwindSafe(|| {
+                let gpu = device.get()?;
+                pictures_held = true;
+                pictures.draw(gpu)
+            }))
+            .unwrap_or_else(|_| {
+                surfaces.clear();
+                Err(device.give_up("drawing panicked".into()))
+            });
             match drawn {
                 Ok(()) => {
                     pictures_drawn = true;
@@ -317,6 +359,15 @@ fn run(shared: &Shared) {
         for question in waiting.asked {
             question.answer(device.gpu.as_ref(), &surfaces);
         }
+    }
+}
+
+/// Has the window of `pictures` let go of what it may hold of a device that is gone, before
+/// a new one is made. Answers as `Pictures::recall`.
+fn let_go_of(pictures: Option<&Pictures>, held: &mut bool, shared: &Shared) -> bool {
+    match pictures {
+        Some(pictures) if std::mem::take(held) => pictures.recall(shared),
+        _ => true,
     }
 }
 
@@ -449,9 +500,31 @@ impl Pictures {
             .iter()
             .map(|picture| picture.draw(gpu))
             .collect::<Result<_, _>>()?;
-        *self.drawn.slot() = Some(drawn);
-        unsafe { PostMessageW(self.hwnd as _, self.message, 0, 0) };
+        self.leave(Change::Show(drawn));
         Ok(())
+    }
+
+    /// Leaves `change` to the window. Answers whether there still is one.
+    fn leave(&self, change: Change) -> bool {
+        *self.drawn.slot() = Some(change);
+        unsafe { PostMessageW(self.hwnd as _, self.message, 0, 0) != 0 }
+    }
+
+    /// Has the window let go of the lost device's swap chains, and waits until it has.
+    /// Answers whether to go on: not once SWM quits.
+    fn recall(&self, shared: &Shared) -> bool {
+        if !self.leave(Change::LetGo) {
+            return true;
+        }
+        let mut waiting = shared.waiting();
+        while !waiting.let_go && !waiting.stop {
+            waiting = shared
+                .wake
+                .wait(waiting)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        waiting.let_go = false;
+        !waiting.stop
     }
 }
 impl Picture {
@@ -698,25 +771,6 @@ pub(crate) mod tests {
     }
     pub(crate) fn lose_device() {
         ask(Question::Lose).unwrap();
-    }
-
-    /// Has a small picture drawn, as the border has its pieces.
-    pub(crate) fn picture(hwnd: windows_sys::Win32::Foundation::HWND) -> Drawn {
-        use windows::Win32::Graphics::DirectComposition::{
-            DCompositionCreateDevice2, IDCompositionDesktopDevice,
-        };
-        let device: IDCompositionDesktopDevice =
-            unsafe { DCompositionCreateDevice2(None::<&windows::core::IUnknown>) }.unwrap();
-        let picture = Picture {
-            size: [16, 1],
-            pixels: vec![255; 64],
-            visual: unsafe { device.CreateVisual() }.unwrap().into(),
-        };
-        draw_pictures(
-            hwnd as isize,
-            windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
-            vec![picture],
-        )
     }
 
     /// Copies what is drawn in `target`, which is gone once it is shown.
