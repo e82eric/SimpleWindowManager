@@ -31,7 +31,19 @@ fn main() {
 }
 
 fn run() {
+    // SWM runs elevated: whatever is loaded by name while it runs, as wgpu does with the
+    // graphics libraries, comes from System32 only, as build.rs has it for the linked ones.
+    let libraries = simple_window_manager_rs::platform_error::check_bool(
+        unsafe {
+            use windows_sys::Win32::System::LibraryLoader::*;
+            SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)
+        },
+        "SetDefaultDllDirectories",
+    );
     simple_window_manager_rs::error_log::initialize();
+    if let Err(error) = libraries {
+        error.report();
+    }
     let startup = tracing::info_span!("startup", stage = tracing::field::Empty);
     let _startup = startup.enter();
     // The C entry point becomes DPI-aware before reading any monitor or window

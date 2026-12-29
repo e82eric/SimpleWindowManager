@@ -257,6 +257,8 @@ impl Gpu {
         // have no redirection bitmap to present to.
         descriptor.backend_options.dx12.presentation_system =
             wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        // Part of Windows. The default first looks for a dxcompiler.dll, which is not.
+        descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         let instance = wgpu::Instance::new(descriptor);
         let request = |software| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
