@@ -621,8 +621,12 @@ pub(crate) mod tests {
             .paint([1600, 40], &snapshot, Vec::new(), true)
             .unwrap();
         assert_eq!(third.canvas.device(), Some(device));
+        let picture = crate::drawing::tests::picture(third_window.0);
+        third.canvas.device();
+        assert_eq!(picture.take().unwrap().len(), 1);
+        assert!(picture.take().is_none());
         // The device goes, as in a driver update: the frame that finds out is not drawn,
-        // and the bar is whole again with the one after it.
+        // and the bar is whole again with the one after it. So are the border's pictures.
         let before = pixels(&third, [1600, 40]);
         crate::drawing::tests::lose_device();
         for _ in 0..2 {
@@ -633,5 +637,6 @@ pub(crate) mod tests {
         }
         assert_ne!(third.canvas.device(), Some(device));
         assert_eq!(pixels(&third, [1600, 40]), before);
+        assert_eq!(picture.take().unwrap().len(), 1);
     }
 }

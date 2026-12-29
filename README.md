@@ -92,7 +92,8 @@ There is some support for using the mouse.
 The main thread owns the input hooks, bar windows, and menu orchestration.
 `swm-window-manager` owns the runtime, window-event hooks, window positioning,
 and the border and drop-preview windows. All menus use a SimpleWindowManager-owned egui tool window on the dedicated `swm-egui-window-menu` thread, drawn with Direct3D 11 into a DirectComposition swap chain. Its window and swap chain persist while hidden. SWM no longer starts NFM's Skia picker runtime or its presentation thread.
-The `swm-drawing` thread draws the bars with wgpu, so no window's thread waits for it.
+The `swm-drawing` thread draws the bars and the border's pieces with wgpu, so no window's
+thread waits for it.
 
 Keyboard hooks recognize compiled bindings and make the swallow/pass-through
 decision immediately. Window-manager actions use a bounded, nonblocking queue;

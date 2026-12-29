@@ -1,12 +1,13 @@
-//! The thread that draws the bars with wgpu. Everything of wgpu happens on it: a bar's
-//! window thread leaves a finished egui frame here and goes on, so it never waits for a
-//! surface's next picture, for a present or a resize, or for a device or pipeline to be
-//! made. A bar that asks for a second frame before its first is drawn gets only the
-//! second.
+//! The thread that draws the bars and the focus border's pieces with wgpu. Everything of
+//! wgpu happens on it: a bar's window thread leaves a finished egui frame here and goes
+//! on, so it never waits for a surface's next picture, for a present or a resize, or for
+//! a device or pipeline to be made. A bar that asks for a second frame before its first
+//! is drawn gets only the second. The border's pieces are drawn once for each device, and
+//! moving or stretching them takes nothing of wgpu.
 //!
 //! The process has one wgpu device, made with the first frame, and made again once it was
-//! lost. While none can be made, it is tried for every few seconds. The pickers and the
-//! focus border draw on the Direct3D 11 device of `gpu`.
+//! lost. While none can be made, it is tried for every few seconds. The pickers
+//! draw on the Direct3D 11 device of `gpu`.
 use egui_wgpu::{RendererOptions, ScreenDescriptor, wgpu};
 use nfm_egui::egui;
 use std::collections::HashMap;
@@ -14,6 +15,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::core::Interface;
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// How long to leave a device alone that could not be made, or that wgpu panicked with.
@@ -46,11 +51,61 @@ impl Drop for Frame {
     }
 }
 
+/// A picture that is drawn once and then moved about by DirectComposition.
+pub(crate) struct Picture {
+    pub(crate) size: [u32; 2],
+    /// Premultiplied BGRA rows from the top.
+    pub(crate) pixels: Vec<u8>,
+    /// Only what the surface is made on; the swap chain can be the content of any visual.
+    pub(crate) visual: IDCompositionVisual,
+}
+
+/// Pictures to draw, and to draw again whenever there is a new device.
+struct Pictures {
+    hwnd: isize,
+    message: u32,
+    pictures: Vec<Picture>,
+    drawn: Drawn,
+}
+// DirectComposition's and DXGI's objects can be used from any thread.
+unsafe impl Send for Pictures {}
+
+/// Where the thread leaves the swap chains that show the pictures, in their order.
+#[derive(Clone, Default)]
+pub(crate) struct Drawn(Arc<Mutex<Option<Vec<IDXGISwapChain3>>>>);
+impl Drawn {
+    fn slot(&self) -> MutexGuard<'_, Option<Vec<IDXGISwapChain3>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn take(&self) -> Option<Vec<IDXGISwapChain3>> {
+        self.slot().take()
+    }
+}
+
+/// Has `pictures` drawn. Each time they are, they are in what this returns and `message`
+/// is posted to `hwnd`.
+pub(crate) fn draw_pictures(hwnd: isize, message: u32, pictures: Vec<Picture>) -> Drawn {
+    let drawn = Drawn::default();
+    let shared = &thread().shared;
+    shared.waiting().pictures = Some(Pictures {
+        hwnd,
+        message,
+        pictures,
+        drawn: drawn.clone(),
+    });
+    shared.wake.notify_one();
+    drawn
+}
+
 /// What waits for the thread.
 #[derive(Default)]
 struct Waiting {
     frames: HashMap<u64, (Arc<Window>, Frame)>,
     gone: Vec<u64>,
+    pictures: Option<Pictures>,
     stop: bool,
     #[cfg(test)]
     asked: Vec<tests::Question>,
@@ -61,7 +116,7 @@ impl Waiting {
         if !self.asked.is_empty() {
             return false;
         }
-        self.frames.is_empty() && self.gone.is_empty() && !self.stop
+        self.frames.is_empty() && self.gone.is_empty() && self.pictures.is_none() && !self.stop
     }
 }
 
@@ -177,8 +232,11 @@ impl Drop for Canvas {
 fn run(shared: &Shared) {
     let mut device = Device::default();
     let mut surfaces: HashMap<u64, Surface> = HashMap::new();
-    // What the last frame of a window failed with, which is reported only once.
+    let mut pictures: Option<Pictures> = None;
+    let mut pictures_drawn = false;
+    // What drawing a window, or the pictures, failed with last.
     let mut failed: HashMap<u64, String> = HashMap::new();
+    let mut pictures_failed = None;
     loop {
         let waiting = {
             let mut waiting = shared.waiting();
@@ -203,6 +261,7 @@ fn run(shared: &Shared) {
                 crate::error_log::report("draw a bar", "the graphics device was lost");
                 surfaces.clear();
                 device.gpu = None;
+                pictures_drawn = false;
             }
             if !frame.first && !surfaces.contains_key(&id) {
                 // It relies on textures that went with the surface.
@@ -215,6 +274,7 @@ fn run(shared: &Shared) {
             }))
             .unwrap_or_else(|_| {
                 surfaces.clear();
+                pictures_drawn = false;
                 Err(device.give_up("drawing panicked".into()))
             });
             match drawn {
@@ -224,10 +284,32 @@ fn run(shared: &Shared) {
                 Err(error) => {
                     surfaces.remove(&id);
                     window.stale.store(true, Ordering::Release);
-                    if failed.get(&id) != Some(&error) {
-                        crate::error_log::report("draw a bar", error.as_str());
-                        failed.insert(id, error);
-                    }
+                    report_new("draw a bar", failed.get(&id), &error);
+                    failed.insert(id, error);
+                }
+            }
+        }
+        if waiting.pictures.is_some() {
+            pictures = waiting.pictures;
+            pictures_drawn = false;
+        }
+        if let Some(pictures) = &pictures
+            && !pictures_drawn
+        {
+            let drawn = catch_unwind(AssertUnwindSafe(|| pictures.draw(device.get()?)))
+                .unwrap_or_else(|_| {
+                    surfaces.clear();
+                    Err(device.give_up("drawing panicked".into()))
+                });
+            match drawn {
+                Ok(()) => {
+                    pictures_drawn = true;
+                    pictures_failed = None;
+                }
+                // Tried again when the thread next has something to do.
+                Err(error) => {
+                    report_new("draw the border", pictures_failed.as_ref(), &error);
+                    pictures_failed = Some(error);
                 }
             }
         }
@@ -235,6 +317,13 @@ fn run(shared: &Shared) {
         for question in waiting.asked {
             question.answer(device.gpu.as_ref(), &surfaces);
         }
+    }
+}
+
+/// Reports `error`, unless it is what failed the `last` time too.
+fn report_new(context: &str, last: Option<&String>, error: &String) {
+    if last != Some(error) {
+        crate::error_log::report(context, error);
     }
 }
 
@@ -353,6 +442,90 @@ impl Gpu {
     }
 }
 
+impl Pictures {
+    fn draw(&self, gpu: &Gpu) -> Result<(), String> {
+        let drawn = self
+            .pictures
+            .iter()
+            .map(|picture| picture.draw(gpu))
+            .collect::<Result<_, _>>()?;
+        *self.drawn.slot() = Some(drawn);
+        unsafe { PostMessageW(self.hwnd as _, self.message, 0, 0) };
+        Ok(())
+    }
+}
+impl Picture {
+    fn draw(&self, gpu: &Gpu) -> Result<IDXGISwapChain3, String> {
+        let target = wgpu::SurfaceTargetUnsafe::CompositionVisual(self.visual.as_raw());
+        let surface = unsafe { gpu.instance.create_surface_unsafe(target) }
+            .map_err(|error| format!("create the surface: {error}"))?;
+        configure(
+            gpu,
+            &surface,
+            self.size,
+            wgpu::TextureUsages::COPY_DST,
+            wgpu::CompositeAlphaMode::PreMultiplied,
+        )?;
+        let target = next(&surface)?;
+        gpu.queue.write_texture(
+            target.texture.as_image_copy(),
+            &self.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(self.size[0] * 4),
+                rows_per_image: None,
+            },
+            target.texture.size(),
+        );
+        gpu.queue.submit([]);
+        gpu.queue.present(target);
+        // The swap chain outlives the surface it was made for.
+        unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
+            .and_then(|surface| surface.swap_chain())
+            .ok_or_else(|| "the surface has no swap chain".into())
+    }
+}
+
+/// Sets `surface` up for pictures of `size` pixels.
+fn configure(
+    gpu: &Gpu,
+    surface: &wgpu::Surface,
+    size: [u32; 2],
+    usage: wgpu::TextureUsages,
+    alpha_mode: wgpu::CompositeAlphaMode,
+) -> Result<(), String> {
+    // Windows can refuse, as while the desktop is disconnected.
+    let refused = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    surface.configure(
+        &gpu.device,
+        &wgpu::SurfaceConfiguration {
+            usage,
+            format: FORMAT,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: size[0],
+            height: size[1],
+            // Shown without waiting for vsync.
+            present_mode: wgpu::PresentMode::Mailbox,
+            desired_maximum_frame_latency: 1,
+            alpha_mode,
+            view_formats: Vec::new(),
+        },
+    );
+    match pollster::block_on(refused.pop()) {
+        Some(error) => Err(format!("set up the surface: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// The picture of `surface` to draw in next.
+fn next(surface: &wgpu::Surface) -> Result<wgpu::SurfaceTexture, String> {
+    match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(target)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(target) => Ok(target),
+        other => Err(format!("the surface has no picture to draw in: {other:?}")),
+    }
+}
+
 /// A window's swap chain and the egui renderer that draws in it.
 struct Surface {
     surface: wgpu::Surface<'static>,
@@ -391,30 +564,18 @@ impl Surface {
     fn draw(&mut self, gpu: &Gpu, frame: &Frame) -> Result<(), String> {
         let (device, queue) = (&gpu.device, &gpu.queue);
         if self.size != Some(frame.size) {
-            // Windows can refuse, as while the desktop is disconnected.
-            let refused = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            self.surface.configure(
-                device,
-                &wgpu::SurfaceConfiguration {
-                    usage: if cfg!(test) {
-                        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
-                    } else {
-                        wgpu::TextureUsages::RENDER_ATTACHMENT
-                    },
-                    format: FORMAT,
-                    color_space: wgpu::SurfaceColorSpace::Auto,
-                    width: frame.size[0],
-                    height: frame.size[1],
-                    // Shown without waiting for vsync.
-                    present_mode: wgpu::PresentMode::Mailbox,
-                    desired_maximum_frame_latency: 1,
-                    alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-                    view_formats: Vec::new(),
-                },
-            );
-            if let Some(error) = pollster::block_on(refused.pop()) {
-                return Err(format!("set up the surface: {error}"));
-            }
+            let usage = if cfg!(test) {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            };
+            configure(
+                gpu,
+                &self.surface,
+                frame.size,
+                usage,
+                wgpu::CompositeAlphaMode::Opaque,
+            )?;
             self.size = Some(frame.size);
         }
         for (id, deltas) in &frame.textures.set {
@@ -422,11 +583,7 @@ impl Surface {
                 self.renderer.update_texture(device, queue, *id, delta);
             }
         }
-        let target = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(target)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(target) => target,
-            other => return Err(format!("the surface has no picture to draw in: {other:?}")),
-        };
+        let target = next(&self.surface)?;
         let screen = ScreenDescriptor {
             size_in_pixels: frame.size,
             pixels_per_point: frame.pixels_per_point,
@@ -541,6 +698,25 @@ pub(crate) mod tests {
     }
     pub(crate) fn lose_device() {
         ask(Question::Lose).unwrap();
+    }
+
+    /// Has a small picture drawn, as the border has its pieces.
+    pub(crate) fn picture(hwnd: windows_sys::Win32::Foundation::HWND) -> Drawn {
+        use windows::Win32::Graphics::DirectComposition::{
+            DCompositionCreateDevice2, IDCompositionDesktopDevice,
+        };
+        let device: IDCompositionDesktopDevice =
+            unsafe { DCompositionCreateDevice2(None::<&windows::core::IUnknown>) }.unwrap();
+        let picture = Picture {
+            size: [16, 1],
+            pixels: vec![255; 64],
+            visual: unsafe { device.CreateVisual() }.unwrap().into(),
+        };
+        draw_pictures(
+            hwnd as isize,
+            windows_sys::Win32::UI::WindowsAndMessaging::WM_NULL,
+            vec![picture],
+        )
     }
 
     /// Copies what is drawn in `target`, which is gone once it is shown.

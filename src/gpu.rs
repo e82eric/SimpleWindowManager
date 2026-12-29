@@ -1,12 +1,10 @@
-//! The Direct3D 11 device that the egui window and the focus border share. The bars
-//! are drawn with wgpu; see `drawing`.
+//! The Direct3D 11 device that the egui window is drawn with. The bars and the focus
+//! border are drawn with wgpu; see `drawing`.
 //!
-//! The device is used from more than one thread: the border is drawn on the window
-//! manager's, the egui window on its own. Creating resources on a device is
-//! free-threaded; drawing on its immediate context is not, so every use of the
-//! context happens inside [`Gpu::lock`].
+//! Creating resources on a device is free-threaded; drawing on its immediate context
+//! is not, so every use of the context happens inside [`Gpu::lock`].
 //!
-//! Each window shows its frames through a DirectComposition swap chain, the same
+//! The window shows its frames through a DirectComposition swap chain, the same
 //! path DWM composes the border with. A transparent window's swap chain carries
 //! premultiplied alpha, which needs no redirection bitmap and no DWM frame tricks.
 use std::sync::{Arc, Mutex};
@@ -98,7 +96,7 @@ impl Gpu {
                     None::<&IDXGIAdapter>,
                     driver,
                     HMODULE::default(),
-                    // BGRA for Direct2D, which draws the border.
+                    // DirectComposition asks for it.
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     Some(&levels),
                     D3D11_SDK_VERSION,

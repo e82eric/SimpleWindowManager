@@ -15,11 +15,9 @@ pub fn border_rect(target: crate::Rect) -> crate::Rect {
 mod dcomp {
     use std::cell::RefCell;
     use std::time::Instant;
-    use windows::Win32::Foundation::{HWND, POINT};
-    use windows::Win32::Graphics::Direct2D::Common::*;
-    use windows::Win32::Graphics::Direct2D::*;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::DirectComposition::*;
-    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 
     thread_local! {
         static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -70,12 +68,13 @@ mod dcomp {
     struct Piece {
         visual: IDCompositionVisual,
         scale: IDCompositionScaleTransform,
-        surfaces: [IDCompositionSurface; 2],
+        /// Its picture in each color, once `drawing` has drawn them.
+        pictures: Option<[IDXGISwapChain3; 2]>,
     }
 
     struct State {
-        _gpu: std::sync::Arc<crate::gpu::Gpu>,
-        _d2_device: ID2D1Device,
+        /// Where `drawing` leaves the pictures.
+        drawn: crate::drawing::Drawn,
         device: IDCompositionDesktopDevice,
         _target: IDCompositionTarget,
         _root: IDCompositionVisual,
@@ -83,71 +82,33 @@ mod dcomp {
         previous: Option<(u32, u32, bool)>,
     }
 
-    fn color_ref(value: u32) -> D2D1_COLOR_F {
-        D2D1_COLOR_F {
-            r: (value & 0xff) as f32 / 255.0,
-            g: ((value >> 8) & 0xff) as f32 / 255.0,
-            b: ((value >> 16) & 0xff) as f32 / 255.0,
-            a: 1.0,
-        }
-    }
-
-    unsafe fn create_piece_surface(
-        device: &IDCompositionDesktopDevice,
-        slice: (u32, u32, u32, u32),
-        color: u32,
-    ) -> crate::platform_error::PlatformResult<IDCompositionSurface> {
-        let (x, y, width, height) = slice;
-        let surface = logged("CreateSurface(border piece)", unsafe {
-            device.CreateSurface(
-                width,
-                height,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )
-        })?;
-        let mut offset = POINT::default();
-        let dc: ID2D1DeviceContext = logged("BeginDraw(border piece)", unsafe {
-            surface.BeginDraw(None, &mut offset)
-        })?;
-        // DirectComposition supplies an already-active D2D context. Always
-        // pair its BeginDraw with surface.EndDraw, including brush failures.
-        let drawn = (|| {
-            let brush = logged("CreateSolidColorBrush(border piece)", unsafe {
-                dc.CreateSolidColorBrush(&color_ref(color), None)
-            })?;
-            let ox = offset.x as f32;
-            let oy = offset.y as f32;
-            let clip = D2D_RECT_F {
-                left: ox,
-                top: oy,
-                right: ox + width as f32,
-                bottom: oy + height as f32,
-            };
-            let rounded = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: ox + 7.0 - x as f32,
-                    top: oy + 7.0 - y as f32,
-                    right: ox + 26.0 - x as f32,
-                    bottom: oy + 26.0 - y as f32,
-                },
-                radiusX: 7.0,
-                radiusY: 7.0,
-            };
-            unsafe {
-                dc.SetDpi(96.0, 96.0);
-                dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-                dc.Clear(Some(&D2D1_COLOR_F::default()));
-                dc.DrawRoundedRectangle(&rounded, &brush, 5.0, None::<&ID2D1StrokeStyle>);
-                dc.PopAxisAlignedClip();
+    /// The part `slice` of the reference border in `color`, a COLORREF, as premultiplied
+    /// BGRA rows: a line 5 pixels wide around a rectangle from 7 to 26, its corners
+    /// rounded by 7.
+    fn picture(slice: (u32, u32, u32, u32), color: u32) -> Vec<u8> {
+        const SAMPLES: u32 = 16;
+        let (left, top, width, height) = slice;
+        let on_line = |x: f32, y: f32| {
+            let [x, y] = [x, y].map(|at| (at - 16.5).abs() - (9.5 - 7.0));
+            let distance = x.max(0.0).hypot(y.max(0.0)) + x.max(y).min(0.0) - 7.0;
+            distance.abs() <= 2.5
+        };
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in top..top + height {
+            for x in left..left + width {
+                let at =
+                    |pixel: u32, sample: u32| pixel as f32 + (sample as f32 + 0.5) / SAMPLES as f32;
+                let covered = (0..SAMPLES * SAMPLES)
+                    .filter(|sample| on_line(at(x, sample % SAMPLES), at(y, sample / SAMPLES)))
+                    .count() as u32;
+                let part = |full: u32| {
+                    ((full * covered + SAMPLES * SAMPLES / 2) / (SAMPLES * SAMPLES)) as u8
+                };
+                let [r, g, b, _] = color.to_le_bytes().map(u32::from);
+                pixels.extend([part(b), part(g), part(r), part(255)]);
             }
-            Ok(())
-        })();
-        drop(dc);
-        let ended = logged("EndDraw(border piece)", unsafe { surface.EndDraw() });
-        drawn?;
-        ended?;
-        Ok(surface)
+        }
+        pixels
     }
 
     impl State {
@@ -156,21 +117,10 @@ mod dcomp {
             normal: u32,
             lost: u32,
         ) -> crate::platform_error::PlatformResult<Self> {
-            let gpu = crate::gpu::shared().map_err(|error| {
-                crate::platform_error::PlatformError::hresult(error.operation, error.hresult)
-            })?;
-            // Direct2D draws the pieces below on the shared immediate context.
-            let _lock = gpu.lock();
-            let dxgi = &gpu.dxgi;
-            let factory: ID2D1Factory1 = logged("D2D1CreateFactory(border)", unsafe {
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-            })?;
-            let d2_device = logged("CreateDevice(border D2D)", unsafe {
-                factory.CreateDevice(dxgi)
-            })?;
+            // Without a device of its own to draw with: `drawing` draws the pictures.
             let device: IDCompositionDesktopDevice =
                 logged("DCompositionCreateDevice2(border)", unsafe {
-                    DCompositionCreateDevice2(&d2_device)
+                    DCompositionCreateDevice2(None::<&windows::core::IUnknown>)
                 })?;
             let target = logged("CreateTargetForHwnd(border)", unsafe {
                 device.CreateTargetForHwnd(HWND(hwnd as _), true)
@@ -179,13 +129,18 @@ mod dcomp {
                 device.CreateVisual()
             })?;
             let mut pieces = Vec::with_capacity(8);
+            let mut pictures = Vec::with_capacity(16);
             for slice in SLICES {
-                let surfaces = unsafe {
-                    [
-                        create_piece_surface(&device, slice, normal)?,
-                        create_piece_surface(&device, slice, lost)?,
-                    ]
-                };
+                for color in [normal, lost] {
+                    pictures.push(crate::drawing::Picture {
+                        size: [slice.2, slice.3],
+                        pixels: picture(slice, color),
+                        visual: logged("CreateVisual(border picture)", unsafe {
+                            device.CreateVisual()
+                        })?
+                        .into(),
+                    });
+                }
                 let visual = logged("CreateVisual(border piece)", unsafe {
                     device.CreateVisual()
                 })?;
@@ -194,7 +149,6 @@ mod dcomp {
                 })?;
                 unsafe {
                     logged("SetTransform(border piece)", visual.SetTransform(&scale))?;
-                    logged("SetContent(border piece)", visual.SetContent(&surfaces[0]))?;
                     logged(
                         "AddVisual(border piece)",
                         root.AddVisual(&visual, true, None::<&IDCompositionVisual>),
@@ -203,14 +157,13 @@ mod dcomp {
                 pieces.push(Piece {
                     visual: visual.into(),
                     scale,
-                    surfaces,
+                    pictures: None,
                 });
             }
             logged("SetRoot(border)", unsafe { target.SetRoot(&root) })?;
-            // The first draw positions all pieces and commits their initial content.
+            // The first draw positions all pieces; `take_pictures` fills them.
             Ok(Self {
-                _gpu: gpu.clone(),
-                _d2_device: d2_device,
+                drawn: crate::drawing::draw_pictures(hwnd, super::PICTURES_DRAWN, pictures),
                 device,
                 _target: target,
                 _root: root.into(),
@@ -242,12 +195,10 @@ mod dcomp {
                         logged("SetScaleX(border piece)", piece.scale.SetScaleX2(sx))?;
                         logged("SetScaleY(border piece)", piece.scale.SetScaleY2(sy))?;
                     }
-                    if recolored {
+                    if recolored && let Some(pictures) = &piece.pictures {
                         logged(
                             "SetContent(border color)",
-                            piece
-                                .visual
-                                .SetContent(&piece.surfaces[usize::from(lost_focus)]),
+                            piece.visual.SetContent(&pictures[usize::from(lost_focus)]),
                         )?;
                     }
                 }
@@ -294,6 +245,20 @@ mod dcomp {
         });
     }
 
+    /// Takes the pictures that `drawing` has drawn, for the next `draw` to show.
+    pub fn take_pictures() {
+        STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut()
+                && let Some(drawn) = state.drawn.take()
+            {
+                for (piece, pictures) in state.pieces.iter_mut().zip(drawn.chunks_exact(2)) {
+                    piece.pictures = Some([pictures[0].clone(), pictures[1].clone()]);
+                }
+                state.previous = None;
+            }
+        });
+    }
+
     /// Block until the composition engine has taken the last committed layout.
     pub unsafe fn wait_for_commit() {
         STATE.with(|slot| {
@@ -314,6 +279,37 @@ mod dcomp {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// Column `x` of a picture as wide as `slice`.
+        fn column(picture: &[u8], slice: (u32, u32, u32, u32), x: u32) -> Vec<&[u8]> {
+            let row = slice.2 as usize * 4;
+            let at = x as usize * 4;
+            picture
+                .chunks_exact(row)
+                .map(|row| &row[at..at + 4])
+                .collect()
+        }
+
+        #[test]
+        fn strips_are_the_same_as_the_corners_they_are_stretched_between() {
+            let picture = |piece: usize| picture(SLICES[piece], 0x2fbdfa);
+            for (strip, left, right) in [(4, 0, 1), (5, 2, 3)] {
+                let line = picture(strip);
+                let line = column(&line, SLICES[strip], 0);
+                assert_eq!(line, column(&picture(left), SLICES[left], 15));
+                assert_eq!(line, column(&picture(right), SLICES[right], 0));
+            }
+            for (strip, top, bottom) in [(6, 0, 2), (7, 1, 3)] {
+                let line = picture(strip);
+                assert_eq!(line[..], picture(top)[15 * 64..]);
+                assert_eq!(line[..], picture(bottom)[..64]);
+            }
+            // The line itself is all color, in BGRA, and half of it on either side.
+            let line = picture(4);
+            let alpha: Vec<u8> = line.chunks_exact(4).map(|pixel| pixel[3]).collect();
+            assert_eq!(alpha[3..11], [0, 128, 255, 255, 255, 255, 128, 0]);
+            assert_eq!(line[5 * 4..6 * 4], [0x2f, 0xbd, 0xfa, 0xff]);
+        }
 
         #[test]
         fn pieces_tile_the_perimeter_without_scaling_normal_corners() {
@@ -340,13 +336,17 @@ mod dcomp {
         }
     }
 }
+/// Posted to the border's window once its pictures are drawn: at the start, and again
+/// after the graphics device was lost.
+const PICTURES_DRAWN: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
+
 unsafe extern "system" fn border_message_loop(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
     wparam: usize,
     lparam: isize,
 ) -> isize {
-    use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+    use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let span = matches!(message, WM_SIZE | WM_WINDOWPOSCHANGING | WM_PAINT).then(|| {
         tracing::info_span!(
@@ -393,6 +393,13 @@ unsafe extern "system" fn border_message_loop(
             };
             // EndPaint is documented to always return nonzero.
             unsafe { EndPaint(hwnd, &paint) };
+            0
+        }
+        PICTURES_DRAWN => {
+            dcomp::take_pictures();
+            if unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) } == 0 {
+                crate::error_log::last_win32("InvalidateRect(border pictures) failed");
+            }
             0
         }
         WM_ERASEBKGND => 1,
