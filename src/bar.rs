@@ -260,16 +260,14 @@ fn with_bar<R>(
 }
 
 /// Gives the new bar `hwnd` its state and renderer.
-pub(crate) fn attach(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(), String> {
-    let renderer = crate::bar_renderer::BarRenderer::new(hwnd)?;
+pub(crate) fn attach(hwnd: windows_sys::Win32::Foundation::HWND) {
     let state = BarState {
-        renderer: Some(renderer),
+        renderer: Some(crate::bar_renderer::BarRenderer::new(hwnd)),
         events: Vec::new(),
         tracking_leave: false,
         cursor: egui::CursorIcon::Default,
     };
     BARS.with(|bars| bars.borrow_mut().insert(hwnd as isize, state));
-    Ok(())
 }
 
 /// Drops `hwnd`'s state and renderer, as the window is destroyed.
@@ -296,28 +294,22 @@ fn paint_window(
     // If the window was destroyed while painting, the renderer drops here.
     let over_bar = with_bar(hwnd, |bar| {
         bar.renderer = Some(renderer);
-        if let Ok(Some(frame)) = &frame {
+        if let Some(frame) = &frame {
             bar.cursor = frame.cursor;
         }
         bar.tracking_leave
     });
-    match frame {
-        Ok(Some(frame)) => {
-            // WM_SETCURSOR came before the move this frame saw; show its answer now.
-            if over_bar == Some(true) {
-                set_cursor(frame.cursor);
-            }
-            if frame.repaint {
-                invalidate(hwnd);
-            }
-            frame.actions
-        }
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            crate::error_log::report("egui bar paint", error);
-            Vec::new()
-        }
+    let Some(frame) = frame else {
+        return Vec::new();
+    };
+    // WM_SETCURSOR came before the move this frame saw; show its answer now.
+    if over_bar == Some(true) {
+        set_cursor(frame.cursor);
     }
+    if frame.repaint {
+        invalidate(hwnd);
+    }
+    frame.actions
 }
 
 /// Runs a frame's `actions` for the bar `hwnd`.
@@ -1201,19 +1193,7 @@ pub fn create_bars(
             }
             return Err(error);
         }
-        if let Err(error) = attach(hwnd) {
-            crate::error_log::report("egui bar initialization", error);
-            unsafe {
-                DestroyWindow(hwnd);
-                for bar in &result {
-                    DestroyWindow(bar.hwnd as _);
-                }
-            }
-            return Err(crate::platform_error::PlatformError::api_code(
-                "egui bar initialization",
-                -1,
-            ));
-        }
+        attach(hwnd);
         unsafe {
             if ShowScrollBar(hwnd, SB_BOTH, 0) == 0 {
                 crate::error_log::last_win32("ShowScrollBar(bar) failed");
@@ -1649,7 +1629,7 @@ mod tests {
         let window = crate::bar_renderer::tests::TestWindow::new();
         let count = || BARS.with(|bars| bars.borrow().len());
         let before = count();
-        attach(window.0).unwrap();
+        attach(window.0);
         with_bar(window.0, |bar| {
             bar.events
                 .push(egui::Event::PointerMoved(egui::pos2(20.0, 20.0)))

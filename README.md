@@ -92,6 +92,7 @@ There is some support for using the mouse.
 The main thread owns the input hooks, bar windows, and menu orchestration.
 `swm-window-manager` owns the runtime, window-event hooks, window positioning,
 and the border and drop-preview windows. All menus use a SimpleWindowManager-owned egui tool window on the dedicated `swm-egui-window-menu` thread, drawn with Direct3D 11 into a DirectComposition swap chain. Its window and swap chain persist while hidden. SWM no longer starts NFM's Skia picker runtime or its presentation thread.
+The `swm-drawing` thread draws the bars with wgpu, so no window's thread waits for it.
 
 Keyboard hooks recognize compiled bindings and make the swallow/pass-through
 decision immediately. Window-manager actions use a bounded, nonblocking queue;
@@ -234,9 +235,10 @@ actions, drive roots, and typed snapshots. `nfm-preview` supplies file-preview
 routing, and `nfm-file-system` owns filesystem options
 and scanning. SWM does not depend on `nfm-rust-win32host` or compile its legacy
 picker runtime, view model, DLL entry points, or Skia menu renderer.
-Neither `rust_nfm.dll` nor `LibNfm.dll` is required. The bar also uses egui and
-Direct3D 11; SWM has no Skia or OpenGL dependency. Each bar owns a persistent swap chain
-and font atlas on its Win32 window thread. Its existing pixel layout, workspace
+Neither `rust_nfm.dll` nor `LibNfm.dll` is required. The bar also uses egui, drawn
+with wgpu on Direct3D 12; SWM has no Skia or OpenGL dependency. Each bar lays its frames
+out on its Win32 window thread and leaves them to the `swm-drawing` thread, which owns the
+wgpu device and each bar's swap chain and font atlas. Its existing pixel layout, workspace
 click targets, 1500 ms status timer, and non-activating tool window remain intact.
 Configured Windows fonts are loaded through GDI, with installed JetBrains Nerd
 Fonts and egui's default fonts as fallbacks. Text and shadows may differ slightly

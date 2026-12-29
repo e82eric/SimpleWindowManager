@@ -1,16 +1,10 @@
-//! The egui renderer each Win32 bar keeps in its `bar::BarState`. It draws with
-//! Direct3D 11 on the device the whole process shares. All access is on the
-//! window thread.
+//! The egui context each Win32 bar keeps in its `bar::BarState`. All access is on the
+//! window thread, which lays a frame out and leaves it to `drawing`'s thread to draw.
 use super::bar::{BarAction, BarSnapshot, paint_bar};
-use crate::egui_d3d11::Renderer;
-use crate::gpu::WindowTarget;
+use crate::drawing::{Canvas, Frame};
 use nfm_egui::egui;
 use std::sync::Arc;
-use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
-    Graphics::Gdi::*,
-    UI::WindowsAndMessaging::GetClientRect,
-};
+use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*};
 
 /// The bar's background, under everything it draws.
 const BACKGROUND: [f32; 4] = [0x3c as f32 / 255.0, 0x38 as f32 / 255.0, 0x36 as f32 / 255.0, 1.0];
@@ -54,42 +48,24 @@ pub(crate) fn bar_input(size: [u32; 2], time: f64, events: Vec<egui::Event>) -> 
     input
 }
 
-/// A bar window's swap chain and the egui renderer drawing into it.
-struct Surface {
-    target: WindowTarget,
-    renderer: Renderer,
-}
-impl Surface {
-    fn new(hwnd: HWND) -> Result<Self, String> {
-        let gpu = crate::gpu::shared()?;
-        let mut client = RECT::default();
-        unsafe { GetClientRect(hwnd, &mut client) };
-        let size = [client.right.max(1) as u32, client.bottom.max(1) as u32];
-        Ok(Self {
-            target: WindowTarget::new(gpu.clone(), hwnd as isize, size, false)?,
-            renderer: Renderer::new(gpu)?,
-        })
-    }
-}
-
-/// One bar's egui context and the Direct3D surface on the bar's window.
+/// One bar's egui context, and where its frames are drawn.
 pub(crate) struct BarRenderer {
-    hwnd: HWND,
-    /// Made again after the device is lost.
-    surface: Option<Surface>,
+    canvas: Canvas,
     ctx: egui::Context,
+    /// Whether `ctx` has not sent a frame yet.
+    first: bool,
     font_name: Option<String>,
     start: std::time::Instant,
 }
 impl BarRenderer {
-    pub(crate) fn new(hwnd: HWND) -> Result<Self, String> {
-        Ok(Self {
-            hwnd,
-            surface: Some(Surface::new(hwnd)?),
+    pub(crate) fn new(hwnd: HWND) -> Self {
+        Self {
+            canvas: Canvas::new(hwnd as isize),
             ctx: bar_context(),
+            first: true,
             font_name: None,
             start: std::time::Instant::now(),
-        })
+        }
     }
 
     /// Runs a frame of `snapshot` with the mouse `events` since the last one;
@@ -100,20 +76,20 @@ impl BarRenderer {
         snapshot: &BarSnapshot,
         events: Vec<egui::Event>,
         present: bool,
-    ) -> Result<Option<BarFrame>, String> {
+    ) -> Option<BarFrame> {
         let mut actions = Vec::new();
         let frame = self.render_frame(size, &snapshot.font_name, events, present, |ui| {
             actions = paint_bar(ui, size, snapshot)
-        })?;
-        Ok(frame.map(|(repaint, cursor)| BarFrame {
+        });
+        frame.map(|(repaint, cursor)| BarFrame {
             actions,
             cursor,
             repaint,
-        }))
+        })
     }
 
-    /// Runs and draws a frame of `run`; whether egui wants another frame at once
-    /// and the cursor it asked for, or `None` when there was nothing to paint.
+    /// Runs a frame of `run` and leaves it to be drawn; whether egui wants another at
+    /// once and the cursor it asked for, or `None` when there was nothing to paint.
     fn render_frame(
         &mut self,
         size: [u32; 2],
@@ -121,12 +97,16 @@ impl BarRenderer {
         events: Vec<egui::Event>,
         present: bool,
         run: impl FnMut(&mut egui::Ui),
-    ) -> Result<Option<(bool, egui::CursorIcon)>, String> {
+    ) -> Option<(bool, egui::CursorIcon)> {
         if size.contains(&0) {
-            return Ok(None);
+            return None;
         }
-        if self.surface.is_none() {
-            self.surface = Some(Surface::new(self.hwnd)?);
+        if self.canvas.take_stale() {
+            // A new surface starts without the font atlas, which a new context sends
+            // again in full.
+            self.ctx = bar_context();
+            self.first = true;
+            self.font_name = None;
         }
         if self.font_name.as_deref() != Some(font_name) {
             self.ctx.set_fonts(bar_fonts(font_name));
@@ -139,36 +119,18 @@ impl BarRenderer {
             .get(&egui::ViewportId::ROOT)
             .is_some_and(|viewport| viewport.repaint_delay.is_zero());
         let cursor = output.platform_output.cursor_icon;
-        let surface = self.surface.as_mut().unwrap();
-        let drawn = (|| {
-            let view = surface.target.view(size)?;
-            surface
-                .renderer
-                .render(&self.ctx, &view, size, BACKGROUND, &mut output)?;
-            drop(view);
-            if present {
-                surface.target.present()?;
-            }
-            Ok::<_, crate::gpu::GpuError>(())
-        })();
-        // Left there only when drawing failed first; the context is made again.
-        output.textures_delta.clear();
-        if let Err(error) = drawn {
-            if surface.target.gpu().lost() {
-                // A new device starts without the font atlas, which a new
-                // context sends again in full.
-                self.surface = None;
-                self.ctx = bar_context();
-                self.font_name = None;
-            }
-            return Err(error.into());
-        }
-        Ok(Some((again, cursor)))
-    }
-
-    #[cfg(test)]
-    fn gpu(&self) -> &Arc<crate::gpu::Gpu> {
-        self.surface.as_ref().unwrap().target.gpu()
+        self.canvas.draw(Frame {
+            size,
+            background: BACKGROUND,
+            pixels_per_point: output.pixels_per_point,
+            primitives: self
+                .ctx
+                .tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point),
+            textures: std::mem::take(&mut output.textures_delta),
+            first: std::mem::take(&mut self.first),
+            present,
+        });
+        Some((again, cursor))
     }
 }
 
@@ -398,13 +360,12 @@ pub(crate) mod tests {
     ) -> BarFrame {
         renderer
             .paint(size, snapshot, events, false)
-            .unwrap()
             .expect("the bar painted")
     }
 
     /// The last frame drawn, `size` pixels, as RGBA rows from the top.
     fn pixels(renderer: &BarRenderer, size: [u32; 2]) -> Vec<u8> {
-        let pixels = renderer.surface.as_ref().unwrap().target.pixels();
+        let pixels = renderer.canvas.pixels().expect("the frame was drawn");
         assert_eq!(pixels.len(), (size[0] * size[1] * 4) as usize);
         pixels
     }
@@ -440,7 +401,7 @@ pub(crate) mod tests {
             );
         let mailbox = configuration.bar_mailboxes.remove(0);
         let window = TestWindow::new();
-        let mut renderer = BarRenderer::new(window.0).unwrap();
+        let mut renderer = BarRenderer::new(window.0);
         let mut snapshot = snapshot();
         let size = [1600, 29];
         let counts = |running, waiting, done| {
@@ -560,18 +521,18 @@ pub(crate) mod tests {
     fn native_bars_share_one_device_and_release_their_resources() {
         let first_window = TestWindow::new();
         let second_window = TestWindow::new();
-        let mut first = BarRenderer::new(first_window.0).unwrap();
-        let mut second = BarRenderer::new(second_window.0).unwrap();
-        assert!(
-            Arc::ptr_eq(first.gpu(), second.gpu()),
-            "each bar made its own device"
-        );
+        let mut first = BarRenderer::new(first_window.0);
+        let mut second = BarRenderer::new(second_window.0);
         let foreground = unsafe { GetForegroundWindow() };
         let mut snapshot = snapshot();
         let size = [1600, 29];
         second
             .paint(size, &snapshot, Vec::new(), false)
             .unwrap();
+        first
+            .paint(size, &snapshot, Vec::new(), false)
+            .unwrap();
+        assert_eq!(first.canvas.device(), second.canvas.device(), "each bar made its own device");
         let rendered = pixels(&second, size);
         assert!(
             rendered
@@ -647,14 +608,26 @@ pub(crate) mod tests {
         first
             .paint([1600, 40], &snapshot, Vec::new(), false)
             .unwrap();
-        let gpu = first.gpu().clone();
+        let device = first.canvas.device().unwrap();
         drop(first);
         // A fresh window exercises shutdown followed by recreation.
         let third_window = TestWindow::new();
-        let mut third = BarRenderer::new(third_window.0).unwrap();
-        assert!(Arc::ptr_eq(&gpu, third.gpu()));
+        let mut third = BarRenderer::new(third_window.0);
         third
             .paint([1600, 40], &snapshot, Vec::new(), true)
             .unwrap();
+        assert_eq!(third.canvas.device(), Some(device));
+        // The device goes, as in a driver update: the frame that finds out is not drawn,
+        // and the bar is whole again with the one after it.
+        let before = pixels(&third, [1600, 40]);
+        crate::drawing::tests::lose_device();
+        for _ in 0..2 {
+            third
+                .paint([1600, 40], &snapshot, Vec::new(), true)
+                .unwrap();
+            third.canvas.device();
+        }
+        assert_ne!(third.canvas.device(), Some(device));
+        assert_eq!(pixels(&third, [1600, 40]), before);
     }
 }

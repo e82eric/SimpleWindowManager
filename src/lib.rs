@@ -9,6 +9,7 @@ pub mod cloak;
 pub mod commands;
 pub mod config;
 pub mod document_picker;
+mod drawing;
 pub mod drop_target;
 mod egui_command_menu;
 mod egui_d3d11;

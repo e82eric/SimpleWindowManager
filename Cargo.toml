@@ -12,6 +12,11 @@ path = "src/swm_mailbox.rs"
 
 [dependencies]
 csv = "1"
+# The version that matches egui.
+egui-wgpu = { version = "=0.36.2", default-features = false }
+pollster = "0.4"
+# For its backend; `egui_wgpu::wgpu` is what the code uses.
+wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
 dhat = { version = "0.3", optional = true }
 crossbeam-channel = "0.5"
 nfm-picker-sources = { git = "https://github.com/e82eric/npicker", rev = "f1c6188ea3b78ae1af6b5df951abdb6acbea20ba" }
@@ -39,6 +44,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

@@ -1205,6 +1205,7 @@ pub fn run(runtime: Runtime, instance_mutex: isize) -> PlatformResult<()> {
                     KillTimer(std::ptr::null_mut(), self.timer);
                 }
                 crate::ui::shutdown();
+                crate::drawing::shutdown();
                 crate::status::shutdown();
                 CoUninitialize();
                 windows_sys::Win32::Foundation::CloseHandle(self.mutex as _);

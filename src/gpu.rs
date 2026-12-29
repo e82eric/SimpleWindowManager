@@ -1,9 +1,8 @@
-//! The one Direct3D 11 device SWM draws with. The bars, the egui window and the
-//! focus border all share it, so the process loads one graphics driver and keeps
-//! one device, rather than an OpenGL context per window beside a Direct3D device.
+//! The Direct3D 11 device that the egui window and the focus border share. The bars
+//! are drawn with wgpu; see `drawing`.
 //!
-//! The device is used from more than one thread: the bars and the border paint on
-//! the UI thread, the egui window on its own. Creating resources on a device is
+//! The device is used from more than one thread: the border is drawn on the window
+//! manager's, the egui window on its own. Creating resources on a device is
 //! free-threaded; drawing on its immediate context is not, so every use of the
 //! context happens inside [`Gpu::lock`].
 //!
@@ -265,41 +264,5 @@ impl WindowTarget {
         unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }
             .ok()
             .context("IDXGISwapChain::Present")
-    }
-
-    /// The frame being drawn, not yet presented, as RGBA rows from the top.
-    #[cfg(test)]
-    pub(crate) fn pixels(&self) -> Vec<u8> {
-        let gpu = &self.gpu;
-        let _lock = gpu.lock();
-        unsafe {
-            let buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0).unwrap();
-            let mut description = D3D11_TEXTURE2D_DESC::default();
-            buffer.GetDesc(&mut description);
-            description.Usage = D3D11_USAGE_STAGING;
-            description.BindFlags = 0;
-            description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            description.MiscFlags = 0;
-            let mut staging = None;
-            gpu.device
-                .CreateTexture2D(&description, None, Some(&mut staging))
-                .unwrap();
-            let staging = staging.unwrap();
-            gpu.context.CopyResource(&staging, &buffer);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            gpu.context
-                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .unwrap();
-            let [width, height] = [description.Width as usize, description.Height as usize];
-            let mut pixels = Vec::with_capacity(width * height * 4);
-            for row in 0..height {
-                let start = mapped.pData.cast::<u8>().add(row * mapped.RowPitch as usize);
-                for pixel in std::slice::from_raw_parts(start, width * 4).chunks_exact(4) {
-                    pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-                }
-            }
-            gpu.context.Unmap(&staging, 0);
-            pixels
-        }
     }
 }
