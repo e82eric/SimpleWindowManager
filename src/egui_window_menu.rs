@@ -259,13 +259,19 @@ fn preview_visible(menu: &dyn PickerView) -> bool {
     }
 }
 
+struct Page {
+    menu: Box<dyn PickerView>,
+    /// See `PickerHost`.
+    draws_preview: bool,
+}
+
 pub(crate) struct WindowMenuApp {
     receiver: mpsc::Receiver<Command>,
     completed: Completion,
     hwnd: isize,
     /// The pickers showing, each a page on top of the one before; the top
     /// one is drawn and takes input.
-    pages: nfm_egui::PageStack<Box<dyn PickerView>>,
+    pages: nfm_egui::PageStack<Page>,
     awaiting_handoff: bool,
     session: Option<u64>,
     appearance: Appearance,
@@ -308,20 +314,29 @@ impl WindowMenuApp {
             (self.completed)(session, outcome);
         }
     }
+    /// What `page` is laid out with now, and its window is sized by.
+    fn appearance(&self, page: &Page) -> Appearance {
+        if page.draws_preview {
+            let previewed = preview_visible(page.menu.as_ref());
+            self.previews.lay_out(&self.appearance, previewed)
+        } else {
+            self.appearance.clone()
+        }
+    }
     /// Window height in points: the configured result rows, the view's header row
     /// and, while it is visible, the preview pane. A page with a height of its
     /// own gets that.
-    fn height(&self, ctx: &egui::Context, menu: &dyn PickerView) -> f32 {
-        if let Some(height) = menu.height(ctx, &self.appearance) {
+    fn height(&self, ctx: &egui::Context, menu: &dyn PickerView, appearance: &Appearance) -> f32 {
+        if let Some(height) = menu.height(ctx, appearance) {
             return height + 2.0 * PICKER_MARGIN;
         }
-        let row = self.appearance.typography.preview_row_height(ctx);
+        let row = appearance.typography.preview_row_height(ctx);
         let mut rows = self.result_rows + 1;
         if menu.has_header() {
             rows += 1;
         }
         let preview = if preview_visible(menu) || menu.sized_with_preview() {
-            self.preview_rows as f32 * row + 15.0
+            self.preview_rows as f32 * appearance.typography.page_row(ctx) + 15.0
         } else {
             0.0
         };
@@ -333,25 +348,28 @@ impl WindowMenuApp {
         &self,
         ctx: &egui::Context,
         menu: &dyn PickerView,
+        appearance: &Appearance,
         bounds: ScreenBounds,
     ) -> ScreenBounds {
         let scale =
             unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd as _) } as f32 / 96.0;
-        menu.window_bounds(ctx, &self.appearance, PICKER_MARGIN, scale)
+        menu.window_bounds(ctx, appearance, PICKER_MARGIN, scale)
             .unwrap_or_else(|| {
-                picker_window_bounds(bounds, self.height(ctx, menu), scale, full_pane(menu))
+                let height = self.height(ctx, menu, appearance);
+                picker_window_bounds(bounds, height, scale, full_pane(menu))
             })
     }
     /// Size the window for the active picker; called again when its layout changes.
     fn present(&mut self, ctx: &egui::Context, bounds: ScreenBounds) {
-        let Some(menu) = self.pages.top() else {
+        let Some(page) = self.pages.top() else {
             return;
         };
-        let window = self.window(ctx, menu.as_ref(), bounds);
+        let menu = page.menu.as_ref();
+        let window = self.window(ctx, menu, &self.appearance(page), bounds);
         self.presentation = Some(bounds);
         self.window = Some(window);
-        self.full_pane = full_pane(menu.as_ref());
-        self.preview_visible = preview_visible(menu.as_ref());
+        self.full_pane = full_pane(menu);
+        self.preview_visible = preview_visible(menu);
         let visible = unsafe { IsWindowVisible(self.hwnd as _) != 0 };
         unsafe {
             SetWindowPos(
@@ -403,8 +421,8 @@ impl WindowMenuApp {
                     self.session = Some(session);
                     self.opened_frame = Some(ctx.cumulative_frame_nr());
                     match self.build(ctx, request) {
-                        Ok(menu) => {
-                            self.pages.open(menu);
+                        Ok(page) => {
+                            self.pages.open(page);
                             self.present(ctx, bounds);
                         }
                         Err(error) => self.finish(ctx, Outcome::Failed(error)),
@@ -425,12 +443,8 @@ impl WindowMenuApp {
         }
     }
     /// Build `request`'s picker as the page that goes on top of those showing.
-    fn build(
-        &self,
-        ctx: &egui::Context,
-        request: Box<dyn PickerRequest>,
-    ) -> Result<Box<dyn PickerView>, String> {
-        request.build(&PickerHost {
+    fn build(&self, ctx: &egui::Context, request: Box<dyn PickerRequest>) -> Result<Page, String> {
+        let host = PickerHost {
             ctx,
             hwnd: self.hwnd,
             appearance: &self.appearance,
@@ -438,6 +452,13 @@ impl WindowMenuApp {
             preview_rows: self.preview_rows,
             file_preview_resolver: &self.file_preview_resolver,
             previews: &self.previews,
+            draws_preview: Default::default(),
+        };
+        let menu = request.build(&host)?;
+        let draws_preview = host.draws_preview.get();
+        Ok(Page {
+            menu,
+            draws_preview,
         })
     }
     /// Size the window for the page now on top, which may have a header or
@@ -461,23 +482,23 @@ impl WindowMenuApp {
         if self.opened_frame == Some(ctx.cumulative_frame_nr()) {
             ctx.input_mut(|input| input.events.clear());
         }
-        let Some(menu) = self.pages.top_mut() else {
+        let Some(page) = self.pages.top() else {
             return;
         };
+        let appearance = self.appearance(page);
+        let menu = &mut self.pages.top_mut().expect("just there").menu;
         let mut placement = Placement::new(ctx.content_rect());
         placement.margin = PICKER_MARGIN;
         // Ctrl+Shift+F switches away from the picker's own position.
         placement.position = menu.position();
-        let previewed = preview_visible(menu.as_ref());
-        let appearance = self.previews.lay_out(&self.appearance, previewed);
         let outcome = menu.show(ctx, placement, &appearance, self.awaiting_handoff);
         // Ctrl+P and full-pane toggles change the window's size, as can a view
         // with its own bounds.
-        let menu = self.pages.top().expect("shown above").as_ref();
+        let menu = self.pages.top().expect("shown above").menu.as_ref();
         if let Some(bounds) = self.presentation
             && (full_pane(menu) != self.full_pane
                 || preview_visible(menu) != self.preview_visible
-                || self.window != Some(self.window(ctx, menu, bounds)))
+                || self.window != Some(self.window(ctx, menu, &appearance, bounds)))
         {
             self.present(ctx, bounds);
         }

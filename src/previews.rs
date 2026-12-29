@@ -63,8 +63,8 @@ impl Previews {
         picker.set_page_painter(Some(preview));
     }
 
-    /// `appearance`, with previews laid out in the font's cells once those are known. To be
-    /// asked at the start of each frame, with whether it shows a preview.
+    /// `appearance`, with previews laid out in the font's cells once those are known: for a
+    /// picker given to `draw`, at the start of each frame, with whether it shows its preview.
     pub(crate) fn lay_out(&self, appearance: &Appearance, previewed: bool) -> Appearance {
         let mut appearance = appearance.clone();
         let scale = self.0.ctx.pixels_per_point();

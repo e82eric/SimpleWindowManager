@@ -27,11 +27,9 @@ impl PickerSource for Processes {
 }
 impl PickerRequest for Processes {
     fn build(self: Box<Self>, host: &PickerHost<'_>) -> Result<Box<dyn PickerView>, String> {
-        Ok(Box::new(ProcessMenu::new(
-            host.ctx,
-            host.result_rows,
-            host.preview_rows,
-        )))
+        let mut menu = ProcessMenu::new(host.ctx, host.result_rows, host.preview_rows);
+        host.draw_preview(menu.0.picker_mut());
+        Ok(Box::new(menu))
     }
 }
 impl PickerView for ProcessMenu {

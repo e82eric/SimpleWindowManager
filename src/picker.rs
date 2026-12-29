@@ -91,12 +91,16 @@ pub struct PickerHost<'a> {
     pub preview_rows: usize,
     pub file_preview_resolver: &'a crate::file_preview::FilePreviewResolver,
     pub(crate) previews: &'a crate::previews::Previews,
+    /// Whether the picker asked for `draw_preview`, and so has its preview's rows as tall as
+    /// that font's cells.
+    pub(crate) draws_preview: std::cell::Cell<bool>,
 }
 impl PickerHost<'_> {
     /// Has the text of `picker`'s preview drawn as a terminal's. Left out, npicker draws it
     /// in the font of the list.
     pub fn draw_preview(&self, picker: &mut SharedPicker) {
         self.previews.draw(picker);
+        self.draws_preview.set(true);
     }
     pub fn config(&self) -> nfm_egui::PickerConfig {
         nfm_egui::PickerConfig {
