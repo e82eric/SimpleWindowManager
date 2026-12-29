@@ -160,7 +160,6 @@ impl WindowTarget {
         gpu: Arc<Gpu>,
         hwnd: isize,
         size: [u32; 2],
-        transparent: bool,
     ) -> Result<Self, GpuError> {
         let size = size.map(|side| side.max(1));
         let description = DXGI_SWAP_CHAIN_DESC1 {
@@ -175,11 +174,7 @@ impl WindowTarget {
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: if transparent {
-                DXGI_ALPHA_MODE_PREMULTIPLIED
-            } else {
-                DXGI_ALPHA_MODE_IGNORE
-            },
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             ..Default::default()
         };
         let swap_chain = {

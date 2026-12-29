@@ -5,7 +5,8 @@
 //! second.
 //!
 //! The process has one wgpu device, made with the first frame, and made again once it was
-//! lost. The pickers and the focus border draw on the Direct3D 11 device of `gpu`.
+//! lost. While none can be made, it is tried for every few seconds. The pickers and the
+//! focus border draw on the Direct3D 11 device of `gpu`.
 use egui_wgpu::{RendererOptions, ScreenDescriptor, wgpu};
 use nfm_egui::egui;
 use std::collections::HashMap;
@@ -15,6 +16,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+/// How long to leave a device alone that could not be made, or that wgpu panicked with.
+const RETRY: Duration = Duration::from_secs(5);
 
 /// A window that frames are drawn in.
 struct Window {
@@ -172,8 +175,10 @@ impl Drop for Canvas {
 }
 
 fn run(shared: &Shared) {
-    let mut gpu: Option<Gpu> = None;
+    let mut device = Device::default();
     let mut surfaces: HashMap<u64, Surface> = HashMap::new();
+    // What the last frame of a window failed with, which is reported only once.
+    let mut failed: HashMap<u64, String> = HashMap::new();
     loop {
         let waiting = {
             let mut waiting = shared.waiting();
@@ -188,57 +193,92 @@ fn run(shared: &Shared) {
         // First, since a new window can have the handle of one that is gone.
         for id in waiting.gone {
             surfaces.remove(&id);
+            failed.remove(&id);
         }
         if waiting.stop {
             return;
         }
         for (id, (window, frame)) in waiting.frames {
-            if gpu.as_ref().is_some_and(Gpu::lost) {
+            if device.gpu.as_ref().is_some_and(Gpu::lost) {
+                crate::error_log::report("draw a bar", "the graphics device was lost");
                 surfaces.clear();
-                gpu = None;
+                device.gpu = None;
+            }
+            if !frame.first && !surfaces.contains_key(&id) {
+                // It relies on textures that went with the surface.
+                window.stale.store(true, Ordering::Release);
+                continue;
             }
             // wgpu and egui_wgpu panic where a device goes in the middle of a frame.
             let drawn = catch_unwind(AssertUnwindSafe(|| {
-                draw(&mut gpu, &mut surfaces, &window, &frame)
+                draw(&mut device, &mut surfaces, &window, &frame)
             }))
             .unwrap_or_else(|_| {
                 surfaces.clear();
-                gpu = None;
-                Err("drawing panicked".into())
+                Err(device.give_up("drawing panicked".into()))
             });
-            if let Err(error) = drawn {
-                surfaces.remove(&id);
-                window.stale.store(true, Ordering::Release);
-                crate::error_log::report("draw a bar", error);
+            match drawn {
+                Ok(()) => {
+                    failed.remove(&id);
+                }
+                Err(error) => {
+                    surfaces.remove(&id);
+                    window.stale.store(true, Ordering::Release);
+                    if failed.get(&id) != Some(&error) {
+                        crate::error_log::report("draw a bar", error.as_str());
+                        failed.insert(id, error);
+                    }
+                }
             }
         }
         #[cfg(test)]
         for question in waiting.asked {
-            question.answer(gpu.as_ref(), &surfaces);
+            question.answer(device.gpu.as_ref(), &surfaces);
         }
     }
 }
 
+/// The process's wgpu device, or why there is none and when to try for one again.
+#[derive(Default)]
+struct Device {
+    gpu: Option<Gpu>,
+    refused: Option<(Instant, String)>,
+}
+impl Device {
+    /// The device, made if there is none.
+    fn get(&mut self) -> Result<&Gpu, String> {
+        if self.gpu.is_none() {
+            if let Some((until, error)) = &self.refused
+                && Instant::now() < *until
+            {
+                return Err(error.clone());
+            }
+            self.gpu = Some(Gpu::new().map_err(|error| self.give_up(error))?);
+        }
+        Ok(self.gpu.as_ref().unwrap())
+    }
+
+    /// Leaves the device for now, because of `error`.
+    fn give_up(&mut self, error: String) -> String {
+        self.gpu = None;
+        self.refused = Some((Instant::now() + RETRY, error.clone()));
+        error
+    }
+}
+
 fn draw(
-    gpu: &mut Option<Gpu>,
+    device: &mut Device,
     surfaces: &mut HashMap<u64, Surface>,
     window: &Window,
     frame: &Frame,
 ) -> Result<(), String> {
-    let gpu = match gpu {
-        Some(gpu) => gpu,
-        None => gpu.insert(Gpu::new()?),
-    };
+    let gpu = device.get()?;
     if !surfaces.contains_key(&window.id) {
-        if !frame.first {
-            return Err("what it was drawn on is gone".into());
-        }
         surfaces.insert(window.id, Surface::new(gpu, window.hwnd)?);
     }
     surfaces.get_mut(&window.id).unwrap().draw(gpu, frame)
 }
 
-/// The process's wgpu device.
 struct Gpu {
     /// Which it is of those made so far.
     #[cfg(test)]

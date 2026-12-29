@@ -460,7 +460,7 @@ impl Surface {
     fn new(hwnd: HWND) -> Result<Self, GpuError> {
         let gpu = crate::gpu::shared()?;
         Ok(Self {
-            target: WindowTarget::new(gpu.clone(), hwnd as isize, [1600, 312], true)?,
+            target: WindowTarget::new(gpu.clone(), hwnd as isize, [1600, 312])?,
             renderer: Renderer::new(gpu)?,
         })
     }

@@ -101,7 +101,8 @@ impl BarRenderer {
         if size.contains(&0) {
             return None;
         }
-        if self.canvas.take_stale() {
+        let stale = self.canvas.take_stale();
+        if stale {
             // A new surface starts without the font atlas, which a new context sends
             // again in full.
             self.ctx = bar_context();
@@ -114,10 +115,13 @@ impl BarRenderer {
         }
         let input = bar_input(size, self.start.elapsed().as_secs_f64(), events);
         let mut output = self.ctx.run_ui(input, run);
-        let again = output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .is_some_and(|viewport| viewport.repaint_delay.is_zero());
+        // A new context always wants another. Where drawing fails, each frame would have a
+        // new one, and the bar would never stop: it waits for its next frame instead.
+        let again = !stale
+            && output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|viewport| viewport.repaint_delay.is_zero());
         let cursor = output.platform_output.cursor_icon;
         self.canvas.draw(Frame {
             size,
