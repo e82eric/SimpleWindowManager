@@ -94,7 +94,7 @@ The main thread owns the input hooks, bar windows, and menu orchestration.
 and the border and drop-preview windows. All menus use a SimpleWindowManager-owned egui tool window on the dedicated `swm-egui-window-menu` thread. Its window persists while hidden; its swap chain and textures do not. SWM no longer starts NFM's Skia picker runtime or its presentation thread.
 The `swm-drawing` thread draws the bars, the menus and the border's pieces with wgpu on
 one device, so no window's thread waits for that; a menu only waits for its first frame
-before its window shows.
+before its window shows, for half a second at most.
 
 Keyboard hooks recognize compiled bindings and make the swallow/pass-through
 decision immediately. Window-manager actions use a bounded, nonblocking queue;
@@ -135,8 +135,8 @@ swap chain and Win32 message loop directly. Windows keyboard, text/IME, pointer 
 clipboard input is translated into egui events; neither eframe nor winit is used. NFM provides window
 enumeration, immutable HWND payloads, background fuzzy search and the picker UI.
 The popup is a tool window, so it is excluded from normal window management and
-the picker itself. Opening refreshes the candidate list; closing retains the GL
-context for the next opening. Startup creates the popup without showing it or
+the picker itself. Opening refreshes the candidate list; closing keeps the
+window and its egui context for the next opening, but not the swap chain and textures. Startup creates the popup without showing it or
 taking focus. Window/process/filesystem sources are refreshed when their menus
 open.
 

@@ -451,6 +451,11 @@ impl Drop for NativeWindow {
     }
 }
 
+/// How long a window that is about to show waits for its first frame, which then comes
+/// late. After a lost device the drawing thread waits for the border's window, whose thread
+/// can wait for another program, or for this very window to say its title.
+const LONGEST_WAIT: Duration = Duration::from_millis(500);
+
 /// Leaves the window's frames to the drawing thread, and has nothing there while the window
 /// is hidden.
 struct Painter {
@@ -504,7 +509,7 @@ impl Painter {
     }
 
     /// Leaves `output` to be drawn at `size` pixels and shown when `present`. With `wait`,
-    /// goes on only once that is done, or can't be.
+    /// goes on once that is done or can't be, or after `LONGEST_WAIT`.
     fn draw(
         &mut self,
         ctx: &egui::Context,
@@ -538,7 +543,7 @@ impl Painter {
         self.started = true;
         if wait {
             // Nothing is ever sent: it ends when the frame is dropped.
-            let _ = drawn.recv();
+            let _ = drawn.recv_timeout(LONGEST_WAIT);
         }
     }
 
@@ -771,6 +776,32 @@ mod tests {
         assert_eq!(painter.canvas.device(), None);
         assert!(!painter.canvas.has_texture(picture.id()));
         painter.draw(&ctx, size, &mut run(), true, true);
+        assert!(painter.canvas.pixels().unwrap() == before);
+    }
+    #[test]
+    fn a_picker_opens_while_the_borders_window_does_not_let_go_of_a_lost_device() {
+        let _device = crate::drawing::tests::device();
+        let window = NativeWindow::new().unwrap();
+        let mut painter = Painter::new(window.hwnd);
+        let ctx = egui::Context::default();
+        let run = || {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("some text");
+            })
+        };
+        // This window stands for the border's too, and answers no messages.
+        let _pictures = crate::drawing::draw_pictures(window.hwnd as isize, WM_APP + 99, vec![]);
+        painter.draw(&ctx, [320, 200], &mut run(), true, true);
+        let before = painter.canvas.pixels().unwrap();
+        painter.hide(&mut run());
+        crate::drawing::tests::lose_device();
+
+        let start = Instant::now();
+        painter.draw(&ctx, [320, 200], &mut run(), true, true);
+        let waited = start.elapsed();
+        assert!(waited >= LONGEST_WAIT, "the drawing thread waits too");
+        assert!(waited < 4 * LONGEST_WAIT);
+        crate::drawing::let_go();
         assert!(painter.canvas.pixels().unwrap() == before);
     }
     #[test]

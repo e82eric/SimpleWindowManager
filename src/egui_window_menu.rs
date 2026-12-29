@@ -41,7 +41,8 @@ enum Command {
     Quit,
 }
 
-/// One persistent context; reopening a menu does not recreate the GPU resources.
+/// One persistent window and egui context. The swap chain and the textures last only while
+/// a menu is open.
 pub struct WindowMenuHost {
     sender: mpsc::Sender<Command>,
     context: Arc<Mutex<Option<egui::Context>>>,
