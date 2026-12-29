@@ -32,6 +32,7 @@ pub mod palette;
 pub mod picker;
 pub mod platform;
 pub mod platform_error;
+mod previews;
 pub mod process;
 pub mod restore;
 pub mod runtime;

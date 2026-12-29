@@ -12,6 +12,7 @@ I wrote this application to target my specific workflow where 90% of windows com
 ## Install
 - You will need to compile the application to install it
   - Install the Rust MSVC toolchain (https://rustup.rs) and the Visual Studio Build Tools.
+  - Unpack Zig 0.17 (https://ziglang.org/download) and put its folder on PATH, or have the environment variable `ZIG` name its `zig.exe`. The pickers' font library is built with it.
   - Make any configuration/customizations (see [User configuration](#user-configuration))
   - Run `.\build.ps1`
   - From an elevated PowerShell, run `.\install.ps1` to copy the build to `C:\Program Files\SimpleWindowManager`
@@ -95,6 +96,15 @@ and the border and drop-preview windows. All menus use a SimpleWindowManager-own
 The `swm-drawing` thread draws the bars, the menus and the border's pieces with wgpu on
 one device, so no window's thread waits for that; a menu only waits for its first frame
 before its window shows, for half a second at most.
+
+The text of a menu's preview is drawn on the same device by npicker's line renderer, in
+the JetBrains Mono that comes with Ghostty, as nterm draws a terminal's. The font is opened
+when a menu first shows a preview, and each preview has a thread of its own for its text.
+What draws it is Ghostty's font library, built with Zig from a fork of Ghostty that
+Cargo.toml names. Its `build.rs` runs the `zig` of the environment variable `ZIG`, which
+`build.local.ps1` can set (`$env:ZIG = 'C:\zig\zig.exe'`), or else the one on PATH, and
+says so if there is none or it is of another version. The first build fetches the
+library's packages.
 
 Keyboard hooks recognize compiled bindings and make the swallow/pass-through
 decision immediately. Window-manager actions use a bounded, nonblocking queue;
@@ -231,7 +241,7 @@ Run those commands from the repository root. The manager requests elevation;
 `build.rs` embeds the `requireAdministrator` manifest.
 
 The Rust menus use shared crates from [npicker](https://github.com/e82eric/npicker),
-pinned to `80ea8a6` in Cargo.toml.
+pinned to `7b74d03` in Cargo.toml.
 `nfm-win32` supplies Windows enumeration, process
 actions, drive roots, and typed snapshots. `nfm-preview` supplies file-preview
 routing, and `nfm-file-system` owns filesystem options

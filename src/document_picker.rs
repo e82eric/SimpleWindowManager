@@ -29,11 +29,9 @@ pub struct DocumentItem {
 
 impl PickerRequest for DocumentPicker {
     fn build(self: Box<Self>, host: &PickerHost<'_>) -> Result<Box<dyn PickerView>, String> {
-        Ok(Box::new(self.view(
-            host.ctx,
-            host.result_rows,
-            host.preview_rows,
-        )?))
+        let mut view = self.view(host.ctx, host.result_rows, host.preview_rows)?;
+        host.draw_preview(&mut view.0);
+        Ok(Box::new(view))
     }
 }
 impl DocumentPicker {

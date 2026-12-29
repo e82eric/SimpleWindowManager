@@ -8,8 +8,12 @@
 //! The process has one wgpu device and one egui renderer on it, made with the first frame,
 //! and made again once the device was lost. While none can be made, it is tried for every
 //! few seconds.
+//!
+//! The text of a picker's preview is drawn on that device too, by threads of the picker's:
+//! see `previews`.
 use egui_wgpu::{RendererOptions, ScreenDescriptor, wgpu};
 use nfm_egui::egui;
+use nfm_page_renderer::{Compositor, Context, IMMEDIATE_SIZE};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -99,6 +103,12 @@ fn name_texture(window: u64, id: egui::TextureId) -> egui::TextureId {
         user => user,
     }
 }
+/// Whether something in it is drawn with a `Context`.
+fn has_pages(frame: &Frame) -> bool {
+    let callback =
+        |of: &egui::ClippedPrimitive| matches!(of.primitive, egui::epaint::Primitive::Callback(_));
+    frame.primitives.iter().any(callback)
+}
 impl Drop for Frame {
     fn drop(&mut self) {
         // egui takes a delta dropped with something in it for a mistake.
@@ -171,10 +181,59 @@ pub(crate) fn let_go() {
     shared.wake.notify_one();
 }
 
+/// What the pickers draw pages of text with, which are pictures in their frames.
+#[derive(Default)]
+struct Pages {
+    /// None while there is no device.
+    context: Option<Context>,
+    /// Who may hold a context, or something made with one.
+    holder: Option<egui::Context>,
+    /// Who asked when there was none.
+    asked: Option<egui::Context>,
+}
+
+/// What to draw pages with for the windows of `ctx`, which is there until they are
+/// `pages_recalled`. If there is no device yet, `ctx` is woken once there is.
+pub(crate) fn pages(ctx: &egui::Context) -> Option<Context> {
+    let mut waiting = thread().shared.waiting();
+    let pages = &mut waiting.pages;
+    let holds = match pages.context {
+        Some(_) => &mut pages.holder,
+        None => &mut pages.asked,
+    };
+    *holds = Some(ctx.clone());
+    pages.context.clone()
+}
+
+/// Whether the device of the last `pages` is lost, so that all that was made with them has
+/// to go, and `let_go_of_pages` be called: until then no other is made.
+pub(crate) fn pages_recalled() -> bool {
+    let Some(thread) = THREAD.get() else {
+        return false;
+    };
+    let pages = &thread.shared.waiting().pages;
+    pages.context.is_none() && pages.holder.is_some()
+}
+
+/// Says that nothing holds what `pages` gave any more, or anything made with it, but for
+/// frames that were left here.
+pub(crate) fn let_go_of_pages() {
+    let Some(Thread { shared, .. }) = THREAD.get() else {
+        return;
+    };
+    // They can be the last to hold the device, and dropping that takes a while.
+    let frames = take_frames_with_pages(&mut shared.waiting().frames);
+    drop(frames);
+    shared.waiting().pages.holder = None;
+    shared.wake.notify_one();
+}
+
 /// What waits for the thread.
 #[derive(Default)]
 struct Waiting {
-    frames: HashMap<u64, (Arc<Window>, Frame)>,
+    /// Stays when the thread takes the rest.
+    pages: Pages,
+    frames: Frames,
     /// Windows that are gone or hidden.
     gone: Vec<u64>,
     pictures: Option<Pictures>,
@@ -191,6 +250,28 @@ impl Waiting {
         }
         self.frames.is_empty() && self.gone.is_empty() && self.pictures.is_none() && !self.stop
     }
+
+    /// Takes what is there for the thread to do.
+    fn take(&mut self) -> Self {
+        let pages = std::mem::take(&mut self.pages);
+        let rest = Self {
+            pages,
+            ..Self::default()
+        };
+        std::mem::replace(self, rest)
+    }
+}
+
+type Frames = HashMap<u64, (Arc<Window>, Frame)>;
+
+/// Takes those frames, whose windows start over.
+fn take_frames_with_pages(frames: &mut Frames) -> Vec<Frame> {
+    let taken = frames.extract_if(|_, (_, frame)| has_pages(frame));
+    let start_over = |(_, (window, frame)): (u64, (Arc<Window>, Frame))| {
+        window.start_over(Duration::ZERO);
+        frame
+    };
+    taken.map(start_over).collect()
 }
 
 #[derive(Default)]
@@ -322,7 +403,11 @@ fn run(shared: &Shared) {
             LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
     }
-    let mut device = Device::default();
+    let mut device = Device {
+        shared,
+        gpu: None,
+        refused: None,
+    };
     let mut surfaces: HashMap<u64, Surface> = HashMap::new();
     let mut pictures: Option<Pictures> = None;
     let mut pictures_drawn = false;
@@ -340,7 +425,7 @@ fn run(shared: &Shared) {
                     .wait(waiting)
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
-            std::mem::take(&mut *waiting)
+            waiting.take()
         };
         // First, since a new window can have the handle of one that is gone.
         for id in waiting.gone {
@@ -354,11 +439,18 @@ fn run(shared: &Shared) {
             pictures = waiting.pictures;
             pictures_drawn = false;
         }
-        for (id, (window, frame)) in waiting.frames {
+        let mut frames = waiting.frames;
+        while let Some(id) = frames.keys().next().copied() {
+            let (window, frame) = frames.remove(&id).unwrap();
             if device.gpu.as_ref().is_some_and(Gpu::lost) {
                 crate::error_log::report(window.drawing(), "the graphics device was lost");
                 start_all_over(&mut surfaces);
-                device.gpu = None;
+                device.leave();
+            }
+            if device.gpu.is_none() && has_pages(&frame) {
+                // They are on the lost device.
+                window.start_over(Duration::ZERO);
+                continue;
             }
             if !frame.first && !surfaces.contains_key(&id) {
                 // It relies on textures that went with the surface.
@@ -367,6 +459,7 @@ fn run(shared: &Shared) {
             }
             if device.gpu.is_none() {
                 pictures_drawn = false;
+                drop(take_frames_with_pages(&mut frames));
                 if !let_go_of(pictures.as_ref(), &mut pictures_held, shared) {
                     return;
                 }
@@ -449,12 +542,30 @@ fn start_all_over(surfaces: &mut HashMap<u64, Surface>) {
 }
 
 /// Has the window of `pictures` let go of what it may hold of a device that is gone, before
-/// a new one is made. Answers as `Pictures::recall`.
+/// a new one is made, and the pickers too. Answers as `Pictures::recall`.
 fn let_go_of(pictures: Option<&Pictures>, held: &mut bool, shared: &Shared) -> bool {
-    match pictures {
+    let go_on = match pictures {
         Some(pictures) if std::mem::take(held) => pictures.recall(shared),
         _ => true,
+    };
+    go_on && recall_pages(shared)
+}
+
+/// Has the pickers let go of what they draw pages with, and waits until they have. Answers
+/// as `Pictures::recall`.
+fn recall_pages(shared: &Shared) -> bool {
+    let Some(holder) = shared.waiting().pages.holder.clone() else {
+        return true;
+    };
+    holder.request_repaint();
+    let mut waiting = shared.waiting();
+    while waiting.pages.holder.is_some() && !waiting.stop {
+        waiting = shared
+            .wake
+            .wait(waiting)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
+    !waiting.stop
 }
 
 /// Reports `error`, unless it is what failed the `last` time too.
@@ -465,12 +576,12 @@ fn report_new(context: &str, last: Option<&String>, error: &String) {
 }
 
 /// The process's wgpu device, or why there is none and when to try for one again.
-#[derive(Default)]
-struct Device {
+struct Device<'a> {
+    shared: &'a Shared,
     gpu: Option<Gpu>,
     refused: Option<(Instant, String)>,
 }
-impl Device {
+impl Device<'_> {
     /// The device, made if there is none.
     fn get(&mut self) -> Result<&mut Gpu, String> {
         if self.gpu.is_none() {
@@ -479,21 +590,35 @@ impl Device {
             {
                 return Err(error.clone());
             }
-            self.gpu = Some(Gpu::new().map_err(|error| self.give_up(error))?);
+            let gpu = Gpu::new().map_err(|error| self.give_up(error))?;
+            let mut waiting = self.shared.waiting();
+            waiting.pages.context = Some(gpu.pages());
+            let asked = waiting.pages.asked.take();
+            drop(waiting);
+            if let Some(ctx) = asked {
+                ctx.request_repaint();
+            }
+            self.gpu = Some(gpu);
         }
         Ok(self.gpu.as_mut().unwrap())
     }
 
     /// Leaves the device for now, because of `error`.
     fn give_up(&mut self, error: String) -> String {
-        self.gpu = None;
+        self.leave();
         self.refused = Some((Instant::now() + RETRY, error.clone()));
         error
+    }
+
+    /// Lets go of the device, which is of no more use.
+    fn leave(&mut self) {
+        self.shared.waiting().pages.context = None;
+        self.gpu = None;
     }
 }
 
 fn draw(
-    device: &mut Device,
+    device: &mut Device<'_>,
     surfaces: &mut HashMap<u64, Surface>,
     window: &Arc<Window>,
     frame: &Frame,
@@ -512,6 +637,8 @@ struct Gpu {
     instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Held for each submission and present, as pages are submitted by other threads.
+    submission: Arc<Mutex<()>>,
     /// Draws every window's frames, with the textures of all.
     renderer: egui_wgpu::Renderer,
     /// Set by wgpu, when it finds the device gone or gives it up.
@@ -544,7 +671,10 @@ impl Gpu {
             .map_err(|error| format!("select a graphics adapter: {error}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SWM"),
+            // Pages are drawn with them. Every DirectX 12 adapter has them.
+            required_features: wgpu::Features::IMMEDIATES,
             required_limits: wgpu::Limits {
+                max_immediate_size: IMMEDIATE_SIZE,
                 max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
                 // The size of a heap that is always resident: the default million take
                 // 32 MiB, and egui uses one or two for each texture.
@@ -578,7 +708,16 @@ impl Gpu {
             instance,
             device,
             queue,
+            submission: Arc::default(),
             lost,
+        })
+    }
+
+    /// What pages are drawn with on it.
+    fn pages(&self) -> Context {
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        Context::new(device, queue, self.submission.clone(), |what, why| {
+            crate::error_log::report("draw a preview", format!("{what}: {why}"))
         })
     }
 
@@ -589,6 +728,13 @@ impl Gpu {
                 unsafe { device.raw_device().GetDeviceRemovedReason() }.is_err()
             })
     }
+}
+
+/// Takes a device's `submission`.
+fn submitting(submission: &Mutex<()>) -> MutexGuard<'_, ()> {
+    submission
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Pictures {
@@ -648,8 +794,10 @@ impl Picture {
             },
             target.texture.size(),
         );
+        let submitting = submitting(&gpu.submission);
         gpu.queue.submit([]);
         gpu.queue.present(target);
+        drop(submitting);
         // The swap chain outlives the surface it was made for.
         unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }
             .and_then(|surface| surface.swap_chain())
@@ -666,6 +814,7 @@ fn configure(
     alpha_mode: wgpu::CompositeAlphaMode,
 ) -> Result<(), String> {
     // Windows can refuse, as while the desktop is disconnected.
+    let _submitting = submitting(&gpu.submission);
     let refused = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
     surface.configure(
         &gpu.device,
@@ -749,6 +898,10 @@ impl Surface {
             self.size = Some(frame.size);
         }
         let (device, queue, renderer) = (&gpu.device, &gpu.queue, &mut gpu.renderer);
+        if has_pages(frame) && renderer.callback_resources.get::<Compositor>().is_none() {
+            let compositor = Compositor::new(device, FORMAT);
+            renderer.callback_resources.insert(compositor);
+        }
         for (id, deltas) in &frame.textures.set {
             self.textures.insert(*id);
             for delta in deltas {
@@ -785,10 +938,13 @@ impl Surface {
         {
             self.last = Some(tests::copy(device, &mut encoder, &target.texture));
         }
-        queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        let submitting = submitting(&gpu.submission);
+        queue.submit([commands]);
         if frame.present {
             queue.present(target);
         }
+        drop(submitting);
         for id in &frame.textures.free {
             self.textures.remove(id);
             renderer.free_texture(id);

@@ -1,6 +1,7 @@
 //! SimpleWindowManager owns this native tool window and event loop; `drawing` draws it.
 //! NFM supplies only enumeration, search and the embedded picker control.
 use crate::picker::{Outcome, PickerHost, PickerRequest, PickerView};
+use crate::previews::Previews;
 use nfm_egui::{Appearance, Placement, egui};
 use std::sync::{Arc, Mutex, mpsc};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -87,6 +88,7 @@ impl WindowMenuHost {
                 let result = crate::egui_native::run(
                     move |hwnd, ctx| {
                         *thread_context.lock().unwrap() = Some(ctx.clone());
+                        let appearance = desktop_appearance();
                         WindowMenuApp {
                             receiver,
                             completed,
@@ -94,7 +96,8 @@ impl WindowMenuHost {
                             pages: nfm_egui::PageStack::new(),
                             awaiting_handoff: false,
                             session: None,
-                            appearance: desktop_appearance(),
+                            previews: Previews::new(ctx, &appearance),
+                            appearance,
                             file_preview_resolver,
                             result_rows,
                             preview_rows,
@@ -266,6 +269,7 @@ pub(crate) struct WindowMenuApp {
     awaiting_handoff: bool,
     session: Option<u64>,
     appearance: Appearance,
+    previews: Previews,
     file_preview_resolver: crate::file_preview::FilePreviewResolver,
     result_rows: usize,
     preview_rows: usize,
@@ -368,6 +372,7 @@ impl WindowMenuApp {
     }
 
     pub(crate) fn logic(&mut self, ctx: &egui::Context, close_requested: bool) {
+        self.previews.let_go_of_lost();
         // Handle close/focus from the previous session before queued reopen requests.
         if close_requested && !self.quitting {
             self.finish(ctx, Outcome::Cancelled);
@@ -432,6 +437,7 @@ impl WindowMenuApp {
             result_rows: self.result_rows,
             preview_rows: self.preview_rows,
             file_preview_resolver: &self.file_preview_resolver,
+            previews: &self.previews,
         })
     }
     /// Size the window for the page now on top, which may have a header or
@@ -462,7 +468,9 @@ impl WindowMenuApp {
         placement.margin = PICKER_MARGIN;
         // Ctrl+Shift+F switches away from the picker's own position.
         placement.position = menu.position();
-        let outcome = menu.show(ctx, placement, &self.appearance, self.awaiting_handoff);
+        let previewed = preview_visible(menu.as_ref());
+        let appearance = self.previews.lay_out(&self.appearance, previewed);
+        let outcome = menu.show(ctx, placement, &appearance, self.awaiting_handoff);
         // Ctrl+P and full-pane toggles change the window's size, as can a view
         // with its own bounds.
         let menu = self.pages.top().expect("shown above").as_ref();

@@ -68,14 +68,16 @@ impl PickerSource for Data {
 impl PickerRequest for DataTable {
     fn build(self: Box<Self>, host: &PickerHost<'_>) -> Result<Box<dyn PickerView>, String> {
         let table = *self;
-        Ok(Box::new(DataView(picker(
+        let mut picker = picker(
             host.ctx,
             table.title,
             table.columns,
             table.rows,
             host.result_rows,
             host.preview_rows,
-        )?)))
+        )?;
+        host.draw_preview(&mut picker);
+        Ok(Box::new(DataView(picker)))
     }
 }
 struct DataView(SharedPicker);

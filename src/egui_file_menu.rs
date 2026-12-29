@@ -68,6 +68,7 @@ impl PickerRequest for Files {
                 },
             )),
         );
+        host.draw_preview(menu.picker_mut());
         Ok(Box::new(FilesView {
             menu,
             action: self.action,

@@ -419,6 +419,7 @@ mod tests {
             result_rows: crate::egui_window_menu::RESULT_ROWS,
             preview_rows: crate::egui_window_menu::PREVIEW_ROWS,
             file_preview_resolver: &resolver,
+            previews: &crate::previews::Previews::new(&ctx, &appearance),
         };
         let (_, template) = cards(&MailboxState::default());
         // The result rows alone fit 2 cards; with the preview's rows, 7.

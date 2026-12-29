@@ -805,6 +805,71 @@ mod tests {
         assert!(painter.canvas.pixels().unwrap() == before);
     }
     #[test]
+    fn a_previews_text_is_drawn_again_after_a_lost_device() {
+        let _device = crate::drawing::tests::device();
+        let window = NativeWindow::new().unwrap();
+        let mut painter = Painter::new(window.hwnd);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.visuals.text_cursor.blink = false);
+        let appearance = crate::egui_window_menu::desktop_appearance();
+        let previews = crate::previews::Previews::new(&ctx, &appearance);
+        let row = crate::egui_data_menu::DataRow {
+            cells: vec!["a row".into()],
+            preview: Some("some text".into()),
+        };
+        let columns = vec!["column".into()];
+        let mut picker =
+            crate::egui_data_menu::picker(&ctx, "title".into(), columns, vec![row], 3, 5).unwrap();
+        previews.draw(&mut picker);
+        let mut frame = |painter: &mut Painter| {
+            previews.let_go_of_lost();
+            let appearance = previews.lay_out(&appearance, true);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let placement = nfm_egui::Placement::new(ui.ctx().content_rect());
+                picker.show(ui.ctx(), placement, &appearance, false);
+            });
+            let is_text =
+                |shape: &egui::epaint::ClippedShape| matches!(shape.shape, egui::Shape::Callback(_));
+            let has_text = output.shapes.iter().any(is_text);
+            painter.draw(&ctx, [640, 400], &mut output, true, false);
+            has_text
+        };
+        let mut until_text = |painter: &mut Painter| {
+            let start = Instant::now();
+            while !frame(painter) {
+                assert!(start.elapsed() < Duration::from_secs(20), "no text came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until_text(&mut painter);
+        until_text(&mut painter);
+        let before = painter.canvas.pixels().unwrap();
+        let device = painter.canvas.device();
+
+        crate::drawing::tests::lose_device();
+        // The drawing thread finds out with the next frame, and then waits for this one. The
+        // frame after that is left there with the old text.
+        let start = Instant::now();
+        until_text(&mut painter);
+        until_text(&mut painter);
+        while !crate::drawing::pages_recalled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        until_text(&mut painter);
+        until_text(&mut painter);
+        assert!(painter.canvas.pixels().unwrap() == before);
+        assert_ne!(painter.canvas.device(), device);
+        // If something had still held the old device, it had tried again after 5 seconds.
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+    #[test]
     fn shift_release_and_focus_handoff_do_not_leak_modifiers() {
         let ctx = egui::Context::default();
         let mut input = Input::default();

@@ -90,8 +90,14 @@ pub struct PickerHost<'a> {
     pub result_rows: usize,
     pub preview_rows: usize,
     pub file_preview_resolver: &'a crate::file_preview::FilePreviewResolver,
+    pub(crate) previews: &'a crate::previews::Previews,
 }
 impl PickerHost<'_> {
+    /// Has the text of `picker`'s preview drawn as a terminal's. Left out, npicker draws it
+    /// in the font of the list.
+    pub fn draw_preview(&self, picker: &mut SharedPicker) {
+        self.previews.draw(picker);
+    }
     pub fn config(&self) -> nfm_egui::PickerConfig {
         nfm_egui::PickerConfig {
             result_rows: self.result_rows,

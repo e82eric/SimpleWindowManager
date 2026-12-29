@@ -513,6 +513,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostty-fonts"
+version = "0.1.0"
+source = "git+https://github.com/e82eric/ghostty?rev=ce23b6b7d278873dcf3c1155fb4e3d709ed1dd04#ce23b6b7d278873dcf3c1155fb4e3d709ed1dd04"
+
+[[package]]
 name = "gif"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -880,6 +885,37 @@ dependencies = [
  "nfm-egui",
  "nfm-preview",
  "nfm_file_system",
+]
+
+[[package]]
+name = "nfm-line-renderer"
+version = "0.1.0"
+source = "git+https://github.com/e82eric/npicker?rev=7b74d031a86c5abf98fae253f7385e631f9eeaf0#7b74d031a86c5abf98fae253f7385e631f9eeaf0"
+dependencies = [
+ "ahash",
+ "nfm-lines",
+ "wgpu",
+]
+
+[[package]]
+name = "nfm-lines"
+version = "0.1.0"
+source = "git+https://github.com/e82eric/npicker?rev=7b74d031a86c5abf98fae253f7385e631f9eeaf0#7b74d031a86c5abf98fae253f7385e631f9eeaf0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "nfm-page-renderer"
+version = "0.1.0"
+source = "git+https://github.com/e82eric/npicker?rev=7b74d031a86c5abf98fae253f7385e631f9eeaf0#7b74d031a86c5abf98fae253f7385e631f9eeaf0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "nfm-egui",
+ "nfm-line-renderer",
+ "nfm-lines",
+ "windows-sys",
 ]
 
 [[package]]
@@ -1425,8 +1461,12 @@ dependencies = [
  "csv",
  "dhat",
  "egui-wgpu",
+ "ghostty-fonts",
  "nfm-egui",
  "nfm-file-system-egui",
+ "nfm-line-renderer",
+ "nfm-lines",
+ "nfm-page-renderer",
  "nfm-picker-sources",
  "nfm-preview",
  "nfm-preview-file",

@@ -24,6 +24,10 @@ nfm-window-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a
 nfm-process-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
 nfm-file-system-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
 nfm_file_system = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
+nfm-line-renderer = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
+nfm-lines = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
+nfm-page-renderer = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
+ghostty-fonts = { git = "https://github.com/e82eric/ghostty", rev = "ce23b6b7d278873dcf3c1155fb4e3d709ed1dd04" }
 nfm-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
 nfm_search_core = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
 nfm-win32 = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }

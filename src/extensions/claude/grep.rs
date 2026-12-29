@@ -148,6 +148,7 @@ impl PickerRequest for Grep {
                 highlight,
             )),
         );
+        host.draw_preview(&mut picker);
         let search_hits = hits.clone();
         let search_cancelled = cancelled.clone();
         std::thread::Builder::new()
