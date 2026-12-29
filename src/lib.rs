@@ -26,7 +26,6 @@ pub mod layout;
 pub mod list_windows;
 pub mod mailbox;
 mod mailbox_picker;
-pub mod markdown_document;
 pub mod model;
 pub mod palette;
 pub mod picker;

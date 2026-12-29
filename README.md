@@ -310,9 +310,9 @@ repaints only on a change, and `wait_event(timeout)` for `Opened`, `Closed` and
 `Activated { id, how }`, where `how` is `Click` or `Enter`. SWM keeps only the
 latest publication. To show an entry, a producer passes any `PickerRequest` to
 `show_picker(request)`; `document_picker::DocumentPicker` lists parts
-of a styled document and previews the whole document at the selected part, and
-`markdown_document::DocumentWriter` builds such documents from lines and
-markdown.
+of a styled document and previews the whole document at the selected part.
+npicker's `nfm_markdown::DocumentWriter` writes such documents from lines and
+markdown, and `StyledDocument::from_lines` has them shown.
 
 The drop-down is SWM's: it opens below the mailbox or centered, closes on a
 second press, and sends the producer those events. A mailbox gives it content of
@@ -374,7 +374,8 @@ spool::register_with(
 
 `ClaudeOptions` and `CodexOptions` set the badge's color while running (`claude`,
 `codex`), the preview's markdown
-theme (including the bat theme for code), the selected prompt's highlight, the
+theme (npicker's `nfm_markdown::Theme`, with the bat theme for code; change what
+`conversation::theme()` gives), the selected prompt's highlight, the
 speakers' colors, `full_pane`, which opens the session filling the monitor up
 to the bar (Ctrl+Shift+F switches back), and `show_attached`, which has each
 session's card say whether its agent is still running. `claude::spark` draws Claude's spark for

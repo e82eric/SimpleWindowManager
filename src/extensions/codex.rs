@@ -19,10 +19,10 @@
 //! documented, so only the records known here are read and anything else is
 //! passed over: a Codex that writes them differently shows less, not an error.
 use crate::document_picker::DocumentPicker;
-use crate::extensions::conversation::{Conversation, first_line};
+use crate::extensions::conversation::{self, Conversation, first_line};
 use crate::extensions::spool::{Kind, ring};
-use crate::markdown_document::Theme;
 use nfm_egui::egui::Color32;
+use nfm_markdown::Theme;
 use serde_json::Value;
 use std::path::Path;
 
@@ -46,7 +46,7 @@ pub struct CodexOptions {
 impl Default for CodexOptions {
     fn default() -> Self {
         Self {
-            theme: Theme::default(),
+            theme: conversation::theme(),
             highlight: Color32::from_rgb(0x3c, 0x38, 0x36),
             you: Color32::from_rgb(0x8e, 0xc0, 0x7c),
             codex: crate::palette::ACCENT,

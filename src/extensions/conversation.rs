@@ -2,10 +2,20 @@
 //! first, and the whole conversation in the preview with the agent's markdown
 //! laid out. The viewers of each agent's transcripts (`claude`, `codex`) read
 //! their own format and write what was said here.
-use crate::document_picker::{DocumentItem, DocumentPicker};
-use crate::markdown_document::{BOLD, DocumentWriter, FAINT, Theme};
+use crate::document_picker::{DocumentItem, DocumentPicker, colored};
 use nfm_egui::egui::Color32;
-use nfm_egui::styled_document::{DocumentRange, Position, Style};
+use nfm_egui::styled_document::{DocumentRange, Position, StyledDocument};
+use nfm_lines::Style;
+use nfm_markdown::{DocumentWriter, Theme};
+
+/// How an agent's markdown looks unless the configuration says otherwise. The
+/// addresses of links are not shown.
+pub fn theme() -> Theme {
+    Theme {
+        link_destinations: false,
+        ..Default::default()
+    }
+}
 
 /// A conversation being written, oldest message first.
 pub struct Conversation {
@@ -59,14 +69,14 @@ impl Conversation {
     /// What the agent said, as markdown.
     pub fn reply(&mut self, markdown: &str) {
         self.agent_speaks();
-        self.out.markdown(markdown, &self.theme);
+        self.out.markdown(markdown, &self.theme, &|_| None);
     }
 
     /// One faint line for something the agent did, such as `→ Edit src/bar.rs`.
     pub fn action(&mut self, text: &str) {
         self.agent_speaks();
         let faint = Style {
-            flags: FAINT,
+            flags: Style::FAINT,
             ..Default::default()
         };
         self.out.line_of(text, faint);
@@ -87,7 +97,7 @@ impl Conversation {
         DocumentPicker {
             title,
             column: "Prompt".into(),
-            document: self.out.finish(),
+            document: StyledDocument::from_lines(&self.out.finish().0),
             items: self.items,
             highlight,
             full_pane,
@@ -96,26 +106,22 @@ impl Conversation {
 
     /// The lines written and the prompts' rows, oldest first.
     #[cfg(test)]
-    pub(crate) fn written(&self) -> (Vec<String>, &[DocumentItem]) {
-        (self.out.texts(), &self.items)
+    pub(crate) fn written(self) -> (Vec<String>, Vec<DocumentItem>) {
+        let mut picker = self.picker(String::new(), Color32::BLACK, true);
+        picker.items.reverse();
+        let rows = (0..).map_while(|row| picker.document.source_row(row));
+        (rows.map(|row| row.text).collect(), picker.items)
     }
 }
 
 fn speaker(out: &mut DocumentWriter, name: &str, color: Color32) {
     out.finish_line();
-    out.push(
-        "▍",
-        Style {
-            foreground: Some(color),
-            ..Default::default()
-        },
-    );
+    out.push("▍", colored(color));
     out.push(
         name,
         Style {
-            foreground: Some(color),
-            flags: BOLD,
-            ..Default::default()
+            flags: Style::BOLD,
+            ..colored(color)
         },
     );
     out.end_line();
@@ -151,17 +157,20 @@ mod tests {
 
     #[test]
     fn the_agents_messages_share_a_name_until_the_next_prompt() {
-        let mut conversation =
-            Conversation::new("Codex", Color32::WHITE, Color32::WHITE, Theme::default());
-        conversation.prompt("one");
-        conversation.action("→ ran it");
-        conversation.reply("done");
-        conversation.prompt("two");
-        let (texts, items) = conversation.written();
+        let conversation = || {
+            let mut conversation =
+                Conversation::new("Codex", Color32::WHITE, Color32::WHITE, theme());
+            conversation.prompt("one");
+            conversation.action("→ ran it");
+            conversation.reply("done");
+            conversation.prompt("two");
+            conversation
+        };
+        let (texts, items) = conversation().written();
         let names: Vec<_> = texts.iter().filter(|line| line.starts_with('▍')).collect();
         assert_eq!(names, ["▍You", "▍Codex", "▍You"]);
         assert_eq!(items.len(), 2);
-        let picker = conversation.picker("t".into(), Color32::BLACK, true);
+        let picker = conversation().picker("t".into(), Color32::BLACK, true);
         let labels: Vec<_> = picker
             .items
             .iter()

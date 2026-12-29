@@ -53,14 +53,15 @@
 //! SWM runs elevated and the folder belongs to the desktop user, so the files
 //! are read as that user (see `process::as_desktop_user`): an entry cannot have
 //! SWM read what the user could not. Entries are also limited in number and size.
-use crate::document_picker::{DocumentItem, DocumentPicker};
+use crate::document_picker::{DocumentItem, DocumentPicker, colored, line_range};
 use crate::mailbox::{
     Animation, BarMailbox, DrawShape, Icon, MailboxActions, MailboxContent, MailboxEntry,
     MailboxEvent, MailboxSender, MailboxState, StateStyle,
 };
-use crate::markdown_document::{DocumentWriter, line_range};
 use nfm_egui::egui::Color32;
-use nfm_egui::styled_document::Style;
+use nfm_egui::styled_document::StyledDocument;
+use nfm_lines::Style;
+use nfm_markdown::DocumentWriter;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
@@ -855,10 +856,6 @@ fn log_picker(
         .map_err(|error| format!("reading {}: {error}", path.display()))?;
     let mut out = DocumentWriter::default();
     let mut items = Vec::new();
-    let colored = |color| Style {
-        foreground: Some(color),
-        ..Default::default()
-    };
     for line in text.lines() {
         let line = strip_escapes(line);
         let line = line.trim_end();
@@ -867,13 +864,14 @@ fn log_picker(
             Some(Severity::Warning) => colored(crate::palette::WARNING),
             None => Style::default(),
         };
+        let at = out.line();
+        out.line_of(line, style);
         if style != Style::default() {
             items.push(DocumentItem {
                 label: line.trim_start().to_owned(),
-                range: line_range(out.line(), line.len()),
+                range: line_range(at, out.last_line_len()),
             });
         }
-        out.line_of(line, style);
     }
     let last = out.line().saturating_sub(1);
     items.push(DocumentItem {
@@ -885,7 +883,7 @@ fn log_picker(
     Ok(DocumentPicker {
         title,
         column: "Output".into(),
-        document: out.finish(),
+        document: StyledDocument::from_lines(&out.finish().0),
         items,
         highlight: options.highlight,
         full_pane: options.full_pane,

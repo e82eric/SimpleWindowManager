@@ -11,11 +11,13 @@
 //! matches, and Esc here to the search text.
 use super::transcript::{self, ClaudeOptions};
 use crate::config::{CommandArgument, PickerCommand};
-use crate::markdown_document::{BOLD, DocumentWriter, line_range};
+use crate::document_picker::{colored, line_range};
 use crate::picker::{Outcome, PickerHost, PickerRequest, PickerView};
 use nfm_egui::shared::{self, SharedItem, SharedPicker};
 use nfm_egui::styled_document::{DocumentPreviewProvider, StyledDocument};
 use nfm_egui::{Appearance, PickerConfig, PickerEvent, Placement, egui};
+use nfm_lines::Style;
+use nfm_markdown::DocumentWriter;
 use nfm_picker_sources::structured::{
     StructuredSchema, StructuredStreamingSnapshot, StructuredStreamingStore,
 };
@@ -420,20 +422,20 @@ fn message_document(
     let mut out = DocumentWriter::default();
     out.line_of(
         speaker(hit.you),
-        nfm_egui::styled_document::Style {
-            foreground: Some(if hit.you { you } else { claude }),
-            flags: BOLD,
-            ..Default::default()
+        Style {
+            flags: Style::BOLD,
+            ..colored(if hit.you { you } else { claude })
         },
     );
     let mut range = None;
     for line in hit.text.lines() {
-        if range.is_none() && line.to_ascii_lowercase().contains(needle) {
-            range = Some(line_range(out.line(), line.len()));
-        }
+        let at = out.line();
         out.line_of(line, Default::default());
+        if range.is_none() && line.to_ascii_lowercase().contains(needle) {
+            range = Some(line_range(at, out.last_line_len()));
+        }
     }
-    (out.finish(), range)
+    (StyledDocument::from_lines(&out.finish().0), range)
 }
 
 struct GrepView {

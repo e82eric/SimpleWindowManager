@@ -19,26 +19,23 @@ pollster = "0.4"
 wgpu = { version = "30.0", default-features = false, features = ["std", "dx12", "wgsl"] }
 dhat = { version = "0.3", optional = true }
 crossbeam-channel = "0.5"
-nfm-picker-sources = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-window-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-process-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-file-system-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm_file_system = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-line-renderer = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-lines = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-page-renderer = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
+nfm-picker-sources = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-window-egui = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-process-egui = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-file-system-egui = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm_file_system = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-line-renderer = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-lines = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-markdown = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-page-renderer = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
 ghostty-fonts = { git = "https://github.com/e82eric/ghostty", rev = "ce23b6b7d278873dcf3c1155fb4e3d709ed1dd04" }
-nfm-egui = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm_search_core = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-win32 = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-preview-file = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
-nfm-preview = { git = "https://github.com/e82eric/npicker", rev = "7b74d031a86c5abf98fae253f7385e631f9eeaf0" }
+nfm-egui = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm_search_core = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-win32 = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-preview-file = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
+nfm-preview = { git = "https://github.com/e82eric/npicker", rev = "92bb486705a45bc44feb31b43b92fcac4a1c000c" }
 serde_json = "1"
 png = "0.18"
-pulldown-cmark = { version = "0.13", default-features = false }
-two-face = "0.5.2"
-unicode-segmentation = "1"
-unicode-width = "0.2"
 tracing = { version = "0.1", features = ["attributes"] }
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json"] }

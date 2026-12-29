@@ -5,8 +5,9 @@
 //! `MailboxSender::show_picker`.
 use crate::picker::{Outcome, PickerHost, PickerRequest, PickerView};
 use nfm_egui::shared::{self, SharedItem, SharedPicker};
-use nfm_egui::styled_document::{DocumentPreviewProvider, DocumentRange, StyledDocument};
+use nfm_egui::styled_document::{DocumentPreviewProvider, DocumentRange, Position, StyledDocument};
 use nfm_egui::{Appearance, PickerConfig, Placement, egui};
+use nfm_lines::{Color, Style};
 use nfm_picker_sources::structured::{StructuredSourceRow, structured_source_with_previews};
 use std::sync::Arc;
 
@@ -25,6 +26,25 @@ pub struct DocumentPicker {
 pub struct DocumentItem {
     pub label: String,
     pub range: DocumentRange,
+}
+
+/// The range covering line `line`, `len` bytes long.
+pub fn line_range(line: usize, len: usize) -> DocumentRange {
+    DocumentRange {
+        start: Position { line, byte: 0 },
+        end: Position {
+            line,
+            byte: len.saturating_sub(1),
+        },
+    }
+}
+
+/// The style of text in `color`, for a `DocumentWriter`.
+pub fn colored(color: egui::Color32) -> Style {
+    Style {
+        foreground: Color::Rgb([color.r(), color.g(), color.b()]),
+        ..Default::default()
+    }
 }
 
 impl PickerRequest for DocumentPicker {
@@ -119,7 +139,7 @@ impl PickerView for DocumentView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::markdown_document::{DocumentWriter, line_range};
+    use nfm_markdown::DocumentWriter;
 
     fn key(key: egui::Key) -> egui::Event {
         egui::Event::Key {
@@ -146,7 +166,7 @@ mod tests {
         let picker = DocumentPicker {
             title: "Parts".into(),
             column: "Part".into(),
-            document: writer.finish(),
+            document: StyledDocument::from_lines(&writer.finish().0),
             items,
             highlight: egui::Color32::DARK_GRAY,
             full_pane: false,
@@ -173,13 +193,20 @@ mod tests {
     }
 
     #[test]
+    fn line_ranges_cover_their_line() {
+        let range = line_range(3, 10);
+        assert_eq!((range.start.line, range.start.byte), (3, 0));
+        assert_eq!((range.end.line, range.end.byte), (3, 9));
+    }
+
+    #[test]
     fn a_full_pane_document_picker_opens_full_pane() {
         let mut writer = DocumentWriter::default();
         writer.line_of("only", Default::default());
         let picker = DocumentPicker {
             title: "Parts".into(),
             column: "Part".into(),
-            document: writer.finish(),
+            document: StyledDocument::from_lines(&writer.finish().0),
             items: Vec::new(),
             highlight: egui::Color32::DARK_GRAY,
             full_pane: true,

@@ -2,9 +2,9 @@
 //! and the whole conversation in the preview with the assistant's markdown laid
 //! out. A mailbox folder opens it for the entry pressed; see `ClaudeOptions`.
 use crate::document_picker::DocumentPicker;
-use crate::extensions::conversation::Conversation;
-use crate::markdown_document::Theme;
+use crate::extensions::conversation::{self, Conversation};
 use nfm_egui::egui::Color32;
+use nfm_markdown::Theme;
 use serde_json::Value;
 use std::path::Path;
 
@@ -28,7 +28,7 @@ pub struct ClaudeOptions {
 impl Default for ClaudeOptions {
     fn default() -> Self {
         Self {
-            theme: Theme::default(),
+            theme: conversation::theme(),
             highlight: Color32::from_rgb(0x3c, 0x38, 0x36),
             you: Color32::from_rgb(0x8e, 0xc0, 0x7c),
             claude: Color32::from_rgb(0xd9, 0x77, 0x57),
