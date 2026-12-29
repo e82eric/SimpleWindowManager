@@ -1,7 +1,7 @@
 //! The egui context each Win32 bar keeps in its `bar::BarState`. All access is on the
 //! window thread, which lays a frame out and leaves it to `drawing`'s thread to draw.
 use super::bar::{BarAction, BarSnapshot, paint_bar};
-use crate::drawing::{Canvas, Frame};
+use crate::drawing::{Canvas, Frame, Kind};
 use nfm_egui::egui;
 use std::sync::Arc;
 use windows_sys::Win32::{Foundation::HWND, Graphics::Gdi::*};
@@ -60,7 +60,7 @@ pub(crate) struct BarRenderer {
 impl BarRenderer {
     pub(crate) fn new(hwnd: HWND) -> Self {
         Self {
-            canvas: Canvas::new(hwnd as isize),
+            canvas: Canvas::new(hwnd as isize, Kind::Bar),
             ctx: bar_context(),
             first: true,
             font_name: None,
@@ -133,6 +133,7 @@ impl BarRenderer {
             textures: std::mem::take(&mut output.textures_delta),
             first: std::mem::take(&mut self.first),
             present,
+            _done: None,
         });
         Some((again, cursor))
     }
@@ -523,6 +524,7 @@ pub(crate) mod tests {
 
     #[test]
     fn native_bars_share_one_device_and_release_their_resources() {
+        let _device = crate::drawing::tests::device();
         let first_window = TestWindow::new();
         let second_window = TestWindow::new();
         let mut first = BarRenderer::new(first_window.0);

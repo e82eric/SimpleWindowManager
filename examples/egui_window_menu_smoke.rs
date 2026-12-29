@@ -1,4 +1,4 @@
-//! Exercises the actual Direct3D egui host without starting a second window manager.
+//! Exercises the actual egui host without starting a second window manager.
 use simple_window_manager_rs::builtin_pickers::{
     CommandList, DataRow, DataTable, FileAction, Files, Processes, Windows,
 };

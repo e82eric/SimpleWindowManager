@@ -1,18 +1,19 @@
-//! The thread that draws the bars and the focus border's pieces with wgpu. Everything of
-//! wgpu happens on it: a bar's window thread leaves a finished egui frame here and goes
-//! on, so it never waits for a surface's next picture, for a present or a resize, or for
-//! a device or pipeline to be made. A bar that asks for a second frame before its first
-//! is drawn gets only the second. The border's pieces are drawn once for each device, and
-//! moving or stretching them takes nothing of wgpu.
+//! The thread that draws the bars, the pickers and the focus border's pieces with wgpu.
+//! Everything of wgpu happens on it: a window's own thread leaves a finished egui frame
+//! here and goes on, so it never waits for a surface's next picture, for a present or a
+//! resize, or for a device or pipeline to be made. A window that asks for a second frame
+//! before its first is drawn gets only the second. The border's pieces are drawn once for
+//! each device, and moving or stretching them takes nothing of wgpu.
 //!
-//! The process has one wgpu device, made with the first frame, and made again once it was
-//! lost. While none can be made, it is tried for every few seconds. The pickers
-//! draw on the Direct3D 11 device of `gpu`.
+//! The process has one wgpu device and one egui renderer on it, made with the first frame,
+//! and made again once the device was lost. While none can be made, it is tried for every
+//! few seconds.
 use egui_wgpu::{RendererOptions, ScreenDescriptor, wgpu};
 use nfm_egui::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
@@ -24,12 +25,40 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// How long to leave a device alone that could not be made, or that wgpu panicked with.
 const RETRY: Duration = Duration::from_secs(5);
 
+/// What a window that frames are drawn in is.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind {
+    /// Opaque, and drawn again every second or so.
+    Bar,
+    /// Shows what is behind it through its frames' alpha. It is drawn only when something
+    /// happens, so it is told when it has to be drawn again: `wake` is posted to it, with
+    /// the milliseconds to wait until then.
+    Picker { wake: u32 },
+}
+
 /// A window that frames are drawn in.
 struct Window {
     id: u64,
     hwnd: isize,
+    kind: Kind,
     /// A frame could not be drawn, and with it went the textures it relied on.
     stale: AtomicBool,
+}
+impl Window {
+    /// Has the window start over with a frame that brings all its textures, after `wait`.
+    fn start_over(&self, wait: Duration) {
+        self.stale.store(true, Ordering::Release);
+        if let Kind::Picker { wake } = self.kind {
+            unsafe { PostMessageW(self.hwnd as _, wake, wait.as_millis() as usize, 0) };
+        }
+    }
+
+    fn drawing(&self) -> &'static str {
+        match self.kind {
+            Kind::Bar => "draw a bar",
+            Kind::Picker { .. } => "draw a picker",
+        }
+    }
 }
 
 /// What egui made of a window, ready to draw.
@@ -39,10 +68,36 @@ pub(crate) struct Frame {
     pub(crate) pixels_per_point: f32,
     pub(crate) primitives: Vec<egui::ClippedPrimitive>,
     pub(crate) textures: egui::TexturesDelta,
-    /// Whether it is the first of its egui context, and `textures` has all it draws with.
+    /// Whether `textures` has all it draws with, as a surface's first frame must.
     pub(crate) first: bool,
     /// Whether to show it, or only draw it.
     pub(crate) present: bool,
+    /// Dropped with the frame, once it is drawn or can't be.
+    pub(crate) _done: Option<SyncSender<()>>,
+}
+impl Frame {
+    /// Gives its textures ids that no other window's have: one renderer has them all.
+    fn name_textures(&mut self, window: u64) {
+        let name = |id| name_texture(window, id);
+        for primitive in &mut self.primitives {
+            if let egui::epaint::Primitive::Mesh(mesh) = &mut primitive.primitive {
+                mesh.texture_id = name(mesh.texture_id);
+            }
+        }
+        let textures = &mut self.textures;
+        textures.set = textures
+            .set
+            .drain()
+            .map(|(id, set)| (name(id), set))
+            .collect();
+        textures.free = textures.free.drain().map(name).collect();
+    }
+}
+fn name_texture(window: u64, id: egui::TextureId) -> egui::TextureId {
+    match id {
+        egui::TextureId::Managed(id) => egui::TextureId::Managed((window << 40) | id),
+        user => user,
+    }
 }
 impl Drop for Frame {
     fn drop(&mut self) {
@@ -120,6 +175,7 @@ pub(crate) fn let_go() {
 #[derive(Default)]
 struct Waiting {
     frames: HashMap<u64, (Arc<Window>, Frame)>,
+    /// Windows that are gone or hidden.
     gone: Vec<u64>,
     pictures: Option<Pictures>,
     let_go: bool,
@@ -202,23 +258,25 @@ pub(crate) fn shutdown() {
 /// A window's place on the drawing thread, until it is dropped.
 pub(crate) struct Canvas(Arc<Window>);
 impl Canvas {
-    pub(crate) fn new(hwnd: isize) -> Self {
+    pub(crate) fn new(hwnd: isize, kind: Kind) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(Arc::new(Window {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             hwnd,
+            kind,
             stale: AtomicBool::new(false),
         }))
     }
 
-    /// Whether what egui sent so far is lost, so that the next frame must be the first of
-    /// a new context. Answers so once.
+    /// Whether what egui sent so far is lost, so that the next frame must bring all its
+    /// textures. Answers so once.
     pub(crate) fn take_stale(&self) -> bool {
         self.0.stale.swap(false, Ordering::AcqRel)
     }
 
     /// Leaves `frame` to be drawn, in place of one that still waits.
     pub(crate) fn draw(&self, mut frame: Frame) {
+        frame.name_textures(self.0.id);
         let shared = &thread().shared;
         let mut waiting = shared.waiting();
         if let Some((_, mut missed)) = waiting.frames.remove(&self.0.id)
@@ -233,9 +291,9 @@ impl Canvas {
         drop(waiting);
         shared.wake.notify_one();
     }
-}
-impl Drop for Canvas {
-    fn drop(&mut self) {
+
+    /// Lets go of all that the window has on the device. Its next frame is a first one.
+    pub(crate) fn clear(&self) {
         let shared = &thread().shared;
         let mut waiting = shared.waiting();
         let missed = waiting.frames.remove(&self.0.id);
@@ -243,6 +301,11 @@ impl Drop for Canvas {
         drop(waiting);
         drop(missed);
         shared.wake.notify_one();
+    }
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -281,7 +344,7 @@ fn run(shared: &Shared) {
         };
         // First, since a new window can have the handle of one that is gone.
         for id in waiting.gone {
-            surfaces.remove(&id);
+            forget(&mut surfaces, id, device.gpu.as_mut());
             failed.remove(&id);
         }
         if waiting.stop {
@@ -293,8 +356,8 @@ fn run(shared: &Shared) {
         }
         for (id, (window, frame)) in waiting.frames {
             if device.gpu.as_ref().is_some_and(Gpu::lost) {
-                crate::error_log::report("draw a bar", "the graphics device was lost");
-                surfaces.clear();
+                crate::error_log::report(window.drawing(), "the graphics device was lost");
+                start_all_over(&mut surfaces);
                 device.gpu = None;
             }
             if !frame.first && !surfaces.contains_key(&id) {
@@ -313,7 +376,7 @@ fn run(shared: &Shared) {
                 draw(&mut device, &mut surfaces, &window, &frame)
             }))
             .unwrap_or_else(|_| {
-                surfaces.clear();
+                start_all_over(&mut surfaces);
                 Err(device.give_up("drawing panicked".into()))
             });
             match drawn {
@@ -321,9 +384,9 @@ fn run(shared: &Shared) {
                     failed.remove(&id);
                 }
                 Err(error) => {
-                    surfaces.remove(&id);
-                    window.stale.store(true, Ordering::Release);
-                    report_new("draw a bar", failed.get(&id), &error);
+                    forget(&mut surfaces, id, device.gpu.as_mut());
+                    window.start_over(RETRY);
+                    report_new(window.drawing(), failed.get(&id), &error);
                     failed.insert(id, error);
                 }
             }
@@ -340,7 +403,7 @@ fn run(shared: &Shared) {
                 pictures.draw(gpu)
             }))
             .unwrap_or_else(|_| {
-                surfaces.clear();
+                start_all_over(&mut surfaces);
                 Err(device.give_up("drawing panicked".into()))
             });
             match drawn {
@@ -359,6 +422,29 @@ fn run(shared: &Shared) {
         for question in waiting.asked {
             question.answer(device.gpu.as_ref(), &surfaces);
         }
+    }
+}
+
+/// Drops a window's surface, and its textures if their device is still there.
+fn forget(surfaces: &mut HashMap<u64, Surface>, id: u64, gpu: Option<&mut Gpu>) {
+    let Some(surface) = surfaces.remove(&id) else {
+        return;
+    };
+    let Some(gpu) = gpu else {
+        return;
+    };
+    for id in &surface.textures {
+        gpu.renderer.free_texture(id);
+    }
+    drop(surface);
+    // wgpu frees what it can when it next has something to do, which may not come soon.
+    let _ = gpu.device.poll(wgpu::PollType::Poll);
+}
+
+/// Drops all surfaces, whose device is gone.
+fn start_all_over(surfaces: &mut HashMap<u64, Surface>) {
+    for (_, surface) in surfaces.drain() {
+        surface.window.start_over(Duration::ZERO);
     }
 }
 
@@ -386,7 +472,7 @@ struct Device {
 }
 impl Device {
     /// The device, made if there is none.
-    fn get(&mut self) -> Result<&Gpu, String> {
+    fn get(&mut self) -> Result<&mut Gpu, String> {
         if self.gpu.is_none() {
             if let Some((until, error)) = &self.refused
                 && Instant::now() < *until
@@ -395,7 +481,7 @@ impl Device {
             }
             self.gpu = Some(Gpu::new().map_err(|error| self.give_up(error))?);
         }
-        Ok(self.gpu.as_ref().unwrap())
+        Ok(self.gpu.as_mut().unwrap())
     }
 
     /// Leaves the device for now, because of `error`.
@@ -409,12 +495,12 @@ impl Device {
 fn draw(
     device: &mut Device,
     surfaces: &mut HashMap<u64, Surface>,
-    window: &Window,
+    window: &Arc<Window>,
     frame: &Frame,
 ) -> Result<(), String> {
     let gpu = device.get()?;
     if !surfaces.contains_key(&window.id) {
-        surfaces.insert(window.id, Surface::new(gpu, window.hwnd)?);
+        surfaces.insert(window.id, Surface::new(gpu, window)?);
     }
     surfaces.get_mut(&window.id).unwrap().draw(gpu, frame)
 }
@@ -426,6 +512,8 @@ struct Gpu {
     instance: wgpu::Instance,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Draws every window's frames, with the textures of all.
+    renderer: egui_wgpu::Renderer,
     /// Set by wgpu, when it finds the device gone or gives it up.
     lost: Arc<AtomicBool>,
 }
@@ -433,10 +521,14 @@ impl Gpu {
     fn new() -> Result<Self, String> {
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::DX12;
-        // Frames go through DirectComposition, as those of `gpu` do: the bars' windows
-        // have no redirection bitmap to present to.
+        // Frames go through DirectComposition: the windows have no redirection bitmap to
+        // present to, and a picker's shows what is behind it.
         descriptor.backend_options.dx12.presentation_system =
             wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        // The default waits, before a frame is drawn, until the last one of the same window
+        // is on the screen. A typed key makes two frames, and all windows wait here.
+        descriptor.backend_options.dx12.latency_waitable_object =
+            wgpu::Dx12UseFrameLatencyWaitableObject::None;
         // Part of Windows. The default first looks for a dxcompiler.dll, which is not.
         descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         let instance = wgpu::Instance::new(descriptor);
@@ -455,7 +547,7 @@ impl Gpu {
             required_limits: wgpu::Limits {
                 max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
                 // The size of a heap that is always resident: the default million take
-                // 32 MiB, and the bars use a handful.
+                // 32 MiB, and egui uses one or two for each texture.
                 max_non_sampler_bindings: 65_536,
                 ..Default::default()
             },
@@ -474,9 +566,15 @@ impl Gpu {
             let lost = lost.clone();
             move |_, _| lost.store(true, Ordering::Release)
         });
+        // Colors are blended as they are, in gamma space.
+        let options = RendererOptions {
+            dithering: false,
+            ..Default::default()
+        };
         Ok(Self {
             #[cfg(test)]
             id: tests::next_device(),
+            renderer: egui_wgpu::Renderer::new(&device, FORMAT, options),
             instance,
             device,
             queue,
@@ -599,43 +697,39 @@ fn next(surface: &wgpu::Surface) -> Result<wgpu::SurfaceTexture, String> {
     }
 }
 
-/// A window's swap chain and the egui renderer that draws in it.
+/// A window's swap chain, and which textures the renderer has for it.
 struct Surface {
+    window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     size: Option<[u32; 2]>,
-    renderer: egui_wgpu::Renderer,
+    textures: HashSet<egui::TextureId>,
     /// What was drawn last, to read back.
     #[cfg(test)]
     last: Option<wgpu::Texture>,
 }
 impl Surface {
-    fn new(gpu: &Gpu, hwnd: isize) -> Result<Self, String> {
+    fn new(gpu: &Gpu, window: &Arc<Window>) -> Result<Self, String> {
         use wgpu::rwh::{
             RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
         };
-        let hwnd = std::num::NonZeroIsize::new(hwnd).ok_or("the window is gone")?;
+        let hwnd = std::num::NonZeroIsize::new(window.hwnd).ok_or("the window is gone")?;
         let target = wgpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(RawDisplayHandle::Windows(WindowsDisplayHandle::new())),
             raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)),
         };
         let surface = unsafe { gpu.instance.create_surface_unsafe(target) }
             .map_err(|error| format!("create the surface: {error}"))?;
-        // Colors are blended as they are, in gamma space, as `egui_d3d11` does.
-        let options = RendererOptions {
-            dithering: false,
-            ..Default::default()
-        };
         Ok(Self {
+            window: window.clone(),
             surface,
             size: None,
-            renderer: egui_wgpu::Renderer::new(&gpu.device, FORMAT, options),
+            textures: HashSet::new(),
             #[cfg(test)]
             last: None,
         })
     }
 
-    fn draw(&mut self, gpu: &Gpu, frame: &Frame) -> Result<(), String> {
-        let (device, queue) = (&gpu.device, &gpu.queue);
+    fn draw(&mut self, gpu: &mut Gpu, frame: &Frame) -> Result<(), String> {
         if self.size != Some(frame.size) {
             let usage = if cfg!(test) {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC
@@ -647,13 +741,18 @@ impl Surface {
                 &self.surface,
                 frame.size,
                 usage,
-                wgpu::CompositeAlphaMode::Opaque,
+                match self.window.kind {
+                    Kind::Bar => wgpu::CompositeAlphaMode::Opaque,
+                    Kind::Picker { .. } => wgpu::CompositeAlphaMode::PreMultiplied,
+                },
             )?;
             self.size = Some(frame.size);
         }
+        let (device, queue, renderer) = (&gpu.device, &gpu.queue, &mut gpu.renderer);
         for (id, deltas) in &frame.textures.set {
+            self.textures.insert(*id);
             for delta in deltas {
-                self.renderer.update_texture(device, queue, *id, delta);
+                renderer.update_texture(device, queue, *id, delta);
             }
         }
         let target = next(&self.surface)?;
@@ -662,13 +761,12 @@ impl Surface {
             pixels_per_point: frame.pixels_per_point,
         };
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.renderer
-            .update_buffers(device, queue, &mut encoder, &frame.primitives, &screen);
+        renderer.update_buffers(device, queue, &mut encoder, &frame.primitives, &screen);
         let [r, g, b, a] = frame.background.map(f64::from);
         let view = target.texture.create_view(&Default::default());
         let mut pass = encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bar"),
+                label: Some("egui"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     resolve_target: None,
@@ -681,7 +779,7 @@ impl Surface {
                 ..Default::default()
             })
             .forget_lifetime();
-        self.renderer.render(&mut pass, &frame.primitives, &screen);
+        renderer.render(&mut pass, &frame.primitives, &screen);
         drop(pass);
         #[cfg(test)]
         {
@@ -692,7 +790,8 @@ impl Surface {
             queue.present(target);
         }
         for id in &frame.textures.free {
-            self.renderer.free_texture(id);
+            self.textures.remove(id);
+            renderer.free_texture(id);
         }
         Ok(())
     }
@@ -709,6 +808,8 @@ pub(crate) mod tests {
         Pixels(u64, Sender<Vec<u8>>),
         /// Which device the window's surface is on.
         Device(u64, Sender<u64>),
+        /// Whether the renderer has the texture.
+        Texture(egui::TextureId, Sender<bool>),
         /// Takes the device away, as a driver update does.
         Lose(Sender<()>),
     }
@@ -727,6 +828,9 @@ pub(crate) mod tests {
                     if let (Some(gpu), true) = (gpu, surfaces.contains_key(&id)) {
                         let _ = answer.send(gpu.id);
                     }
+                }
+                Self::Texture(id, answer) => {
+                    let _ = answer.send(gpu.is_some_and(|gpu| gpu.renderer.texture(&id).is_some()));
                 }
                 Self::Lose(answer) => {
                     use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
@@ -753,6 +857,14 @@ pub(crate) mod tests {
         NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// To be held by a test that loses the device, or minds that another does.
+    pub(crate) fn device() -> MutexGuard<'static, ()> {
+        static DEVICE: Mutex<()> = Mutex::new(());
+        DEVICE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn ask<T>(question: impl FnOnce(Sender<T>) -> Question) -> Option<T> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let shared = &thread().shared;
@@ -765,8 +877,13 @@ pub(crate) mod tests {
         pub(crate) fn pixels(&self) -> Option<Vec<u8>> {
             ask(|answer| Question::Pixels(self.0.id, answer))
         }
+        /// The device it has a surface on, `None` when it has none.
         pub(crate) fn device(&self) -> Option<u64> {
             ask(|answer| Question::Device(self.0.id, answer))
+        }
+        pub(crate) fn has_texture(&self, id: egui::TextureId) -> bool {
+            let id = name_texture(self.0.id, id);
+            ask(|answer| Question::Texture(id, answer)).unwrap()
         }
     }
     pub(crate) fn lose_device() {

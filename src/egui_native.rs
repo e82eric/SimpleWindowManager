@@ -1,9 +1,9 @@
 //! Win32-only egui host. No global hooks, raw-input registration, synthetic keys,
 //! or attachment to another thread's input queue.
-use crate::egui_d3d11::Renderer;
+use crate::drawing::{Canvas, Frame, Kind};
 use crate::egui_window_menu::WindowMenuApp;
-use crate::gpu::{GpuError, WindowTarget};
 use nfm_egui::egui;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::INFINITE;
 use windows_sys::Win32::{
@@ -451,54 +451,108 @@ impl Drop for NativeWindow {
     }
 }
 
-/// The window's swap chain and the egui renderer drawing into it.
-struct Surface {
-    target: WindowTarget,
-    renderer: Renderer,
+/// Leaves the window's frames to the drawing thread, and has nothing there while the window
+/// is hidden.
+struct Painter {
+    canvas: Canvas,
+    /// Whether the thread has the textures of the frames so far.
+    started: bool,
+    /// Every texture but the font atlas, which egui keeps itself, to send them again.
+    textures: HashMap<egui::TextureId, Vec<egui::epaint::ImageDelta>>,
 }
-impl Surface {
-    fn new(hwnd: HWND) -> Result<Self, GpuError> {
-        let gpu = crate::gpu::shared()?;
-        Ok(Self {
-            target: WindowTarget::new(gpu.clone(), hwnd as isize, [1600, 312])?,
-            renderer: Renderer::new(gpu)?,
-        })
+impl Painter {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            canvas: Canvas::new(hwnd as isize, Kind::Picker { wake: WAKE }),
+            started: false,
+            textures: HashMap::new(),
+        }
     }
 
-    /// Draws `output` at `size` pixels, and shows it when `present`.
+    /// Notes the textures that a frame changes.
+    fn keep(&mut self, delta: &egui::TexturesDelta) {
+        for (id, images) in &delta.set {
+            if *id == egui::TextureId::default() {
+                continue;
+            }
+            let kept = self.textures.entry(*id).or_default();
+            for image in images {
+                if image.is_whole() {
+                    kept.clear();
+                }
+                kept.push(image.clone());
+            }
+        }
+    }
+
+    /// All textures as they are now.
+    fn all(&self, ctx: &egui::Context) -> egui::TexturesDelta {
+        let mut all = egui::TexturesDelta::default();
+        all.push(
+            egui::TextureId::default(),
+            egui::epaint::ImageDelta::full(
+                ctx.fonts(|fonts| fonts.image()),
+                egui::TextureOptions::LINEAR,
+            ),
+        );
+        for (id, images) in &self.textures {
+            for image in images {
+                all.push(*id, image.clone());
+            }
+        }
+        all
+    }
+
+    /// Leaves `output` to be drawn at `size` pixels and shown when `present`. With `wait`,
+    /// goes on only once that is done, or can't be.
     fn draw(
         &mut self,
         ctx: &egui::Context,
         size: [u32; 2],
         output: &mut egui::FullOutput,
         present: bool,
-    ) -> Result<(), GpuError> {
-        let view = self.target.view(size)?;
-        self.renderer
-            .render(ctx, &view, size, [0.0; 4], output)?;
-        drop(view);
-        if present {
-            self.target.present()?;
+        wait: bool,
+    ) {
+        if self.canvas.take_stale() {
+            self.started = false;
         }
-        Ok(())
+        let first = !self.started;
+        let mut textures = std::mem::take(&mut output.textures_delta);
+        self.keep(&textures);
+        if first {
+            textures.set = std::mem::take(&mut self.all(ctx).set);
+        }
+        // Only now, since the frame can still draw with them.
+        self.textures.retain(|id, _| !textures.free.contains(id));
+        let (done, drawn) = std::sync::mpsc::sync_channel(0);
+        self.canvas.draw(Frame {
+            size,
+            background: [0.0; 4],
+            pixels_per_point: output.pixels_per_point,
+            primitives: ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point),
+            textures,
+            first,
+            present,
+            _done: wait.then_some(done),
+        });
+        self.started = true;
+        if wait {
+            // Nothing is ever sent: it ends when the frame is dropped.
+            let _ = drawn.recv();
+        }
     }
-}
 
-/// Makes egui send its font atlas again in full, for a renderer on a new device.
-/// Changing the font definitions rebuilds the fonts, so this adds or removes a
-/// family nothing uses.
-fn resend_fonts(ctx: &egui::Context) {
-    let mut definitions = ctx.fonts(|fonts| fonts.definitions().clone());
-    let marker = egui::FontFamily::Name("swm-new-device".into());
-    if definitions.families.remove(&marker).is_none() {
-        let fallback = definitions
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .cloned()
-            .unwrap_or_default();
-        definitions.families.insert(marker, fallback);
+    /// Takes the texture changes of a frame that nobody sees, and lets go of what the
+    /// window has on the device.
+    fn hide(&mut self, output: &mut egui::FullOutput) {
+        if std::mem::take(&mut self.started) {
+            self.canvas.clear();
+        }
+        self.keep(&output.textures_delta);
+        self.textures
+            .retain(|id, _| !output.textures_delta.free.contains(id));
+        output.textures_delta.clear();
     }
-    ctx.set_fonts(definitions);
 }
 
 pub(crate) fn run(
@@ -510,8 +564,7 @@ pub(crate) fn run(
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let mut window = NativeWindow::new()?;
-    // Made again, with the fonts sent again, after the device is lost.
-    let mut surface = Some(Surface::new(window.hwnd)?);
+    let mut painter = Painter::new(window.hwnd);
     let ctx = egui::Context::default();
     let hwnd_id = window.hwnd as usize;
     ctx.set_request_repaint_callback(move |info| unsafe {
@@ -573,32 +626,24 @@ pub(crate) fn run(
             let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
             viewport.native_pixels_per_point = Some(scale);
             viewport.focused = Some(focused);
-            if surface.is_none() {
-                match Surface::new(window.hwnd) {
-                    Ok(made) => {
-                        // Before the frame, so this frame sends the atlas.
-                        resend_fonts(&ctx);
-                        surface = Some(made);
-                    }
-                    Err(error) => crate::error_log::report("egui window surface", error),
-                }
-            }
             let mut output = ctx.run_ui(input, |ui| app.ui(ui));
-            // Always consume texture deltas, including the hidden startup frame.
-            // Keep the last complete frame visible while the main thread
-            // resolves a menu command. The accepting frame has closed rows.
-            if let Some(current) = surface.as_mut()
-                && let Err(error) = current.draw(&ctx, size, &mut output, !app.awaiting_handoff())
-            {
-                if current.target.gpu().lost() {
-                    surface = None;
-                    window.input.wake(Duration::ZERO);
-                }
-                crate::error_log::report("egui window paint", error);
+            let visible = unsafe { IsWindowVisible(window.hwnd) != 0 };
+            let shown = output
+                .viewport_output
+                .values()
+                .flat_map(|viewport| &viewport.commands)
+                .fold(visible, |shown, command| match command {
+                    egui::ViewportCommand::Visible(visible) => *visible,
+                    _ => shown,
+                });
+            if shown {
+                // Keep the last complete frame visible while the main thread
+                // resolves a menu command. The accepting frame has closed rows.
+                // A window that is about to show has its frame first.
+                painter.draw(&ctx, size, &mut output, !app.awaiting_handoff(), !visible);
+            } else {
+                painter.hide(&mut output);
             }
-            // Left there only when there is no surface or drawing failed first;
-            // a new surface has the fonts sent again.
-            output.textures_delta.clear();
             for command in &output.platform_output.commands {
                 if let egui::OutputCommand::CopyText(text) = command {
                     unsafe {
@@ -669,6 +714,65 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picker_gets_its_pictures_back_after_a_lost_device_and_leaves_none_when_hidden() {
+        let _device = crate::drawing::tests::device();
+        let mut window = NativeWindow::new().unwrap();
+        let mut painter = Painter::new(window.hwnd);
+        let ctx = egui::Context::default();
+        let picture = ctx.load_texture(
+            "picture",
+            egui::ColorImage::filled([8, 8], egui::Color32::from_rgb(200, 40, 60)),
+            egui::TextureOptions::LINEAR,
+        );
+        let size = [320, 200];
+        let run = || {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                ui.label("some text");
+                ui.image((picture.id(), egui::vec2(40.0, 40.0)));
+            })
+        };
+        let red = |pixels: &[u8]| {
+            pixels
+                .chunks_exact(4)
+                .filter(|pixel| *pixel == [200, 40, 60, 255])
+                .count()
+        };
+        painter.draw(&ctx, size, &mut run(), true, true);
+        let before = painter.canvas.pixels().unwrap();
+        assert!(red(&before) > 1200, "the picture is drawn");
+        assert_eq!(before[before.len() - 1], 0, "what is behind the window shows");
+        assert!(painter.canvas.has_texture(picture.id()));
+
+        // The frame that finds the device gone is not drawn, and the window is told.
+        window.input.deadline = None;
+        crate::drawing::tests::lose_device();
+        painter.draw(&ctx, size, &mut run(), true, true);
+        unsafe {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, window.hwnd, WAKE, WAKE, PM_REMOVE) != 0 {
+                DispatchMessageW(&message);
+            }
+        }
+        assert!(window.input.deadline.is_some());
+        painter.draw(&ctx, size, &mut run(), true, true);
+        assert!(painter.canvas.pixels().unwrap() == before);
+
+        // A hidden one has nothing on the device, and is whole when it shows again.
+        painter.hide(&mut run());
+        assert_eq!(painter.canvas.device(), None);
+        assert!(!painter.canvas.has_texture(picture.id()));
+        painter.draw(&ctx, size, &mut run(), true, true);
+        assert!(painter.canvas.pixels().unwrap() == before);
+    }
     #[test]
     fn shift_release_and_focus_handoff_do_not_leak_modifiers() {
         let ctx = egui::Context::default();
